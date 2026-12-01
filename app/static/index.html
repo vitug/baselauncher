@@ -1076,7 +1076,7 @@ function tabView(){
     empty:'пусто — добавьте папку или скрипт кнопкой «＋ добавить»'};
   const ql=q.toLowerCase();
   const okText=b=>(b.name+' '+(b.path||'')+' '+(b.ws||'')+' '+(b.server||'')+' '+(b.ref||'')+' '+(b.descr||'')).toLowerCase().includes(ql);
-  const okFam=b=>(fam==='all'||fam==='__bad'||b.family===fam);
+  const okFam=b=>(fam==='all'||(fam==='__bad'?(b.path_ok===false||b.exe_ok===false):b.family===fam));
   if(TAB==='recent'){
     const rec=(STATE.recent||[]).slice().sort((a,b)=>String(b.last_ts||'').localeCompare(String(a.last_ts||'')))
       .filter(r=>!ql||okText(r));
@@ -1401,7 +1401,9 @@ function render(){
   $('tabs').innerHTML=tabsHtml();
   const T=tabView();
   if(TAB==='tools'){ $('rows').innerHTML=T.html; shown=T.n; }
-  else if(TAB!=='all'&&!searching&&fam!=='__bad'){
+  else if(TAB!=='all'){
+    /* поиск/фильтр действуют В КОНТЕКСТЕ вкладки (избранное, открытые, недавние):
+       tabView() сам применяет q и fam — глобальный поиск только на вкладке «Все» */
     $('rows').innerHTML=T.html; shown=T.n;
   } else if(searching||fam==='__bad'){
     const list=STATE.bases.filter(b=>{
@@ -1434,7 +1436,7 @@ function render(){
   /* пусто на экране, но базы есть: частая причина — активный фильтр/поиск.
      Пишем это прямо в пустом состоянии, иначе выглядит как «избранное пропало». */
   const favAll=STATE.bases.filter(b=>b.fav).length;
-  let emptyTxt=(TAB!=='all'&&!searching&&fam!=='__bad')?(T.empty||'пусто'):'ничего не найдено';
+  let emptyTxt=(TAB!=='all')?(T.empty||'пусто'):'ничего не найдено';
   let emptyHtml=null;
   if(!shown){
     if(TAB==='fav'&&favAll&&(searching||fam!=='all')){
