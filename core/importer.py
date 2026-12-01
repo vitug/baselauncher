@@ -196,6 +196,7 @@ def build_state() -> dict:
             pwd_cfg=pwd_cfg, pwd_note=pwd_note,
             folder=keys.get('Folder', '/'),
             connect=connect,
+            version=keys.get('Version', '').strip(),
             path=path, server=srvr, ref=ref, ws=ws,
             app=keys.get('App', 'Auto'),
             order=keys.get('OrderInTree', ''),

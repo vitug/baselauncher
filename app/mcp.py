@@ -618,7 +618,12 @@ def t_run_batch(a: dict) -> dict:
                       'message': f'база открыта в Конфигураторе (PID {pids}); монопольные операции '
                                  f'упадут. Закройте сеанс или передайте allow_running=true'})
     timeout = max(30.0, min(float(a.get('timeout') or 1800), 7200.0))
-    cmd, mode = _build_cmd(b, {'mode': 'designer', 'extra_keys': keys})
+    cmd, mode = _build_cmd(b, {'mode': 'designer', 'extra_keys': keys,
+                               # креды ИБ: аргументы → сохранённые у базы (set_credentials).
+                               # Без них база с пользователями ИБ падает:
+                               # «Пользователь ИБ не идентифицирован» (exit 1, 3–6 с)
+                               'user': a.get('user'), 'pwd': a.get('pwd'),
+                               'platform': a.get('platform')})
     t0 = time.time()
     try:
         p = subprocess.run(cmd, timeout=timeout, capture_output=True)
@@ -644,6 +649,107 @@ def t_run_batch(a: dict) -> dict:
                   'out_file': out_path, 'log': log_txt, 'cmd': _mask(cmd),
                   **({'files_loaded': len(loaded_files), 'skipped_support': skipped_support,
                       'list_file': list_file} if loaded_files else {})})
+
+
+def t_update_base(a: dict) -> dict:
+    """Обновление базы на поддержке типовым файлом поставки (.cf/.cfu) одним шагом.
+
+    Конфигуратор в пакетном режиме: /UpdateCfg <файл> (объединение с формами поставщика —
+    как ручное «Обновить конфигурацию») + /UpdateDBCfg (реструктуризация). Перед этим —
+    бэкап файловой базы (robocopy рядом, каталог <имя>_backup_<ts>). Возвращает exit,
+    текст /Out и путь бэкапа; успех по строке «Обновление конфигурации успешно завершено».
+    """
+    import subprocess
+    from core import com
+    st = _state()
+    b = _resolve(st, str(a.get('base') or ''))
+    cf = (a.get('cf') or '').strip().strip('"')
+    if not cf:
+        return _err('укажите cf: путь к файлу обновления поставщика (.cf полный файл '
+                    'обновляет с любой версии; .cfu — цепочка, проверяйте FromVersions)')
+    src = Path(cf)
+    if not src.is_file():
+        return _err('файла нет: %s' % src)
+    if src.suffix.lower() not in ('.cf', '.cfu'):
+        return _err('ожидался .cf или .cfu, получен %s' % src.suffix)
+    pids = (b.get('running_pids') or {}).get('designer')
+    if pids and not a.get('allow_running'):
+        return _text({'ok': False, 'already_running': True, 'pid': pids, 'mode': 'designer',
+                      'message': 'база открыта в Конфигураторе (PID %s); обновление '
+                                 'монопольно. Закройте сеанс или передайте allow_running=true'
+                                 % pids})
+    # --- бэкап файловой базы (каталог целиком; сверка размера 1Cv8.1CD) ---
+    backup_dir = ''
+    backup_note = ''
+    bpath = (b.get('path') or '').strip()
+    if not a.get('backup', True):
+        backup_note = 'бэкап отключён (backup=false)'
+    elif not bpath or not Path(bpath).is_dir():
+        backup_note = 'база серверная/веб или папки нет — бэкап не делался; снимите копию сами'
+    else:
+        ts = time.strftime('%Y%m%d_%H%M%S')
+        backup_dir = '%s_backup_%s' % (bpath.rstrip('\\/'), ts)
+        r = subprocess.run(['robocopy', bpath, backup_dir, '/E', '/COPY:DAT', '/NFL',
+                            '/NDL', '/NJH', '/NJS', '/NP'],
+                           capture_output=True, timeout=1800)
+        # robocopy: 0-7 — успех (файлы скопированы/уже есть); 8+ — ошибка
+        one_cd_src = Path(bpath) / '1Cv8.1CD'
+        one_cd_dst = Path(backup_dir) / '1Cv8.1CD'
+        size_ok = (one_cd_src.is_file() and one_cd_dst.is_file()
+                   and one_cd_src.stat().st_size == one_cd_dst.stat().st_size)
+        if r.returncode >= 8 or not size_ok:
+            return _err('бэкап не удался (robocopy rc=%s, сверка 1Cv8.1CD %s) — обновление '
+                        'не запускалось. Каталог-недоделка: %s'
+                        % (r.returncode, 'ок' if size_ok else 'НЕ сошёлся', backup_dir))
+    # --- запуск: /UpdateCfg <cf> + /UpdateDBCfg ---
+    keys = [f'/UpdateCfg "{src}"', '/UpdateDBCfg']
+    if a.get('dynamic'):
+        keys[-1] = '/UpdateDBCfg -Dynamic-'
+    out_path = (a.get('out') or '').strip()
+    if not out_path:
+        dd = str(((b.get('our') or {}).get('dump_dir') or '')).strip()
+        try:
+            Path(dd).mkdir(parents=True, exist_ok=True)
+            out_path = str(Path(dd) / 'update_out.txt')
+        except OSError:
+            out_path = ''
+    if out_path:
+        keys.append(f'/Out"{out_path}"')
+    keys.append('/DisableStartupDialogs')
+    keys.append('/DisableStartupMessages')
+    timeout = max(60.0, min(float(a.get('timeout') or 3600), 7200.0))
+    cmd, mode = _build_cmd(b, {'mode': 'designer', 'extra_keys': keys,
+                               'user': a.get('user'), 'pwd': a.get('pwd'),
+                               'platform': a.get('platform')})
+    t0 = time.time()
+    try:
+        p = subprocess.run(cmd, timeout=timeout, capture_output=True)
+        code, timed_out = p.returncode, False
+    except subprocess.TimeoutExpired:
+        code, timed_out = -1, True
+    log_txt = _slice_log(Path(out_path)) if out_path else ''
+    ok = code == 0 and not timed_out
+    version = ''
+    if ok and a.get('check', True):
+        # версия после обновления — COM, ненавязчиво (коннектор может не совпасть — не критично)
+        try:
+            res = com.probe_async(b.get('connect') or '',
+                                  str(a.get('user') or b.get('user') or ''),
+                                  str(a.get('pwd') or b.get('pwd') or ''),
+                                  b.get('exe') or '', 45, want_users=False,
+                                  base_version=b.get('version') or '')
+            version = str(((res.get('config') or {}).get('version') or ''))
+        except Exception:                             # noqa: BLE001
+            version = ''
+    return _text({'ok': ok, 'exit': code, 'timed_out': timed_out,
+                  'seconds': int(time.time() - t0), 'base': b['name'], 'mode': mode,
+                  'cf': str(src), 'out_file': out_path, 'log': log_txt, 'cmd': _mask(cmd),
+                  'backup_dir': backup_dir, 'backup_note': backup_note,
+                  'version_after': version,
+                  'success_marker': 'Обновление конфигурации успешно завершено',
+                  'hint': ('реструктуризация может идти десятки минут (большая база); '
+                           'первый запуск клиента выполняет обработчики обновления БСП '
+                           '(запустите базу вручную)')})
 
 
 def _git_section(src: Path, a: dict) -> dict:
@@ -923,7 +1029,8 @@ def t_cominfo(a: dict) -> dict:
     if pwd is None:
         pwd = b.get('pwd') or ''
     res = com.probe_async(b.get('connect') or '', user, str(pwd), b.get('exe') or '',
-                          float(a.get('timeout') or 90))
+                          float(a.get('timeout') or 90),
+                          base_version=b.get('version') or '')
     if a.get('save') and (a.get('user') is not None or a.get('pwd') is not None):
         patch = {}
         if a.get('user') is not None:
@@ -996,7 +1103,8 @@ def t_base_users(a: dict) -> dict:
     if pwd is None:
         pwd = b.get('pwd') or ''
     res = com.probe_async(b.get('connect') or '', user, str(pwd), b.get('exe') or '',
-                          float(a.get('timeout') or 90), want_users=True)
+                          float(a.get('timeout') or 90), want_users=True,
+                          base_version=b.get('version') or '')
     names = [str(r.get('Имя') or '').strip() for r in (res.get('users') or [])]
     return _text({'ok': bool(res.get('ok')), 'base': b['name'], 'users': [n for n in names if n],
                   'users_count': res.get('users_count'), 'platform': res.get('com_platform') or '',
@@ -1133,6 +1241,21 @@ TOOLS = [
       'allow_extra_files': {'type': 'boolean', 'description': 'разрешить загрузку, даже если в git-рабочей копии выгрузки есть изменения вне списка files (по умолчанию — стоп)'},
       'user': {'type': 'string'}, 'pwd': {'type': 'string'},
       'platform': {'type': 'string'}}, t_run_batch),
+    ('update_base', 'Обновление базы на поддержке типовым файлом поставщика: бэкап файловой '
+     'базы (robocopy, сверка 1Cv8.1CD) → Конфигуратор /UpdateCfg <cf|cfu> + /UpdateDBCfg '
+     '→ COM-проверка версии. cf — путь к файлу обновления (полный 1cv8.cf обновляет с любой '
+     'версии; cfu — проверяйте FromVersions цепочки). Успех: exit 0 и строка лога '
+     '«Обновление конфигурации успешно завершено». Первый запуск клиента выполнит '
+     'обработчики обновления БСП — запустить базу вручную. dynamic=true — реструктуризация '
+     'в динамическом режиме; backup=false — без бэкапа; check=false — не проверять версию; '
+     'timeout — секунды, по умолчанию 3600.',
+     {'base': {'type': 'string'}, 'cf': {'type': 'string'},
+      'user': {'type': 'string'}, 'pwd': {'type': 'string'},
+      'platform': {'type': 'string'},
+      'dynamic': {'type': 'boolean'}, 'backup': {'type': 'boolean', 'description': 'по умолчанию true'},
+      'check': {'type': 'boolean', 'description': 'проверить версию после (COM), по умолчанию true'},
+      'out': {'type': 'string'}, 'timeout': {'type': 'number'},
+      'allow_running': {'type': 'boolean'}}, t_update_base),
     ('git_baseline', 'Сделать каталог XML-выгрузки базы git-репозиторием: ветка xml-state, '
      'автокоммит baseline (после первичной выгрузки XML). Дальше контроль изменений — git: '
      'dump_changes показывает git status/diff, а run_batch с files блокирует загрузку, если '
@@ -1241,7 +1364,7 @@ TOOL_MAP = {name: (desc, schema, fn) for name, desc, schema, fn in TOOLS}
 
 REQUIRED = {
     'get_base': ['base'], 'launch_base': ['base'], 'run_processing': ['base', 'processing'],
-    'run_batch': ['base', 'extra_keys'], 'dump_changes': ['base'], 'git_baseline': ['base'],
+    'run_batch': ['base', 'extra_keys'], 'update_base': ['base', 'cf'], 'dump_changes': ['base'], 'git_baseline': ['base'],
     'delete_base': ['base'], 'dryrun': ['base'], 'open_web': ['base'],
     'close_sessions': ['base'],
     'add_base': ['name'], 'add_folder': ['name'], 'move_base': ['base', 'folder'],

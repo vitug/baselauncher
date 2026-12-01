@@ -1079,7 +1079,8 @@ async def base_users(guid: str, req: Request):
     pwd = body.get('pwd')
     if pwd is None:
         pwd = base.get('pwd') or ''
-    res = com.probe_async(base.get('connect') or '', user, pwd, base.get('exe') or '', 90, want_users=True)
+    res = com.probe_async(base.get('connect') or '', user, pwd, base.get('exe') or '', 90,
+                          want_users=True, base_version=base.get('version') or '')
     names = [str(r.get('Имя') or '').strip() for r in (res.get('users') or [])]
     return {'ok': bool(res.get('ok')), 'users': [n for n in names if n],
             'users_count': res.get('users_count'), 'platform': res.get('com_platform') or '',
@@ -1106,7 +1107,8 @@ async def base_cominfo(guid: str, req: Request):
     pwd = body.get('pwd')
     if pwd is None:
         pwd = base.get('pwd') or ''
-    res = com.probe_async(base.get('connect') or '', user, pwd, base.get('exe') or '', 90)
+    res = com.probe_async(base.get('connect') or '', user, pwd, base.get('exe') or '', 90,
+                          base_version=base.get('version') or '')
     if body.get('save') and (body.get('user') is not None or body.get('pwd') is not None):
         patch = {}
         if body.get('user') is not None:

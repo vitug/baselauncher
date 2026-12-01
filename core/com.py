@@ -288,15 +288,35 @@ def extensions_supported(compat: str) -> bool:
     return _version_key(c)[:3] >= [8, 3, 11]
 
 
+_ACTIVE_SESS_RE = re.compile(r'используйте\s+(?:версию\s+)?([\d][\d.]{3,}[\d])', re.I)
+
+
+def _find_platform_by_version(version: str, roots=None) -> str:
+    """exe платформы точной версии (с comcntr.dll), ''. По каталогам установки."""
+    roots = roots if roots is not None else ROOTS
+    want = (version or '').strip()
+    if not want:
+        return ''
+    for v, p in _available_connectors(roots):
+        if v == want:
+            return p
+    return ''
+
+
 def probe(connect: str, user: str = '', pwd: str = '', exe: str = '',
-          users_limit: int = 200, want_users: bool = True) -> dict:
-    """Подключиться и собрать сведения о базе. Возвращает dict (ok/error/...)."""
+          users_limit: int = 200, want_users: bool = True,
+          base_version: str = '') -> dict:
+    """Подключиться и собрать сведения о базе. Возвращает dict (ok/error/...).
+
+    base_version — Version= из ibases.v8i: COM-коннектор подбирается под неё
+    (файловая база с активными сеансами требует совпадения версий).
+    """
     try:
         import pythoncom
         pythoncom.CoInitialize()                   # COM в рабочем потоке (не главном) надо поднять
     except Exception:                              # noqa: BLE001
         pythoncom = None                           # type: ignore[assignment]
-    use_exe = pick_connector_exe(exe) or exe
+    use_exe = pick_connector_exe(exe, base_version) or exe
     err = ensure_connector(use_exe)
     if err:
         return {'ok': False, 'error': err, 'stage': 'register'}
@@ -305,19 +325,38 @@ def probe(connect: str, user: str = '', pwd: str = '', exe: str = '',
     except Exception as e:                         # noqa: BLE001
         return {'ok': False, 'error': 'нет pywin32 (win32com): %s' % e, 'stage': 'import'}
     out: dict = {'ok': False, 'platform': exe, 'com_platform': use_exe, 'connect_user': user}
+    cs = _conn_string(connect, user, pwd)
+    prog = _dispatching() or 'V83.COMConnector'
+    conn = None
     try:
-        conn = dyn.Dispatch(_dispatching() or 'V83.COMConnector').Connect(
-            _conn_string(connect, user, pwd))
+        conn = dyn.Dispatch(prog).Connect(cs)
     except Exception as e:                         # noqa: BLE001
         msg = str(e)
-        hint = ''
-        low = msg.lower()
-        if 'идентификация' in low or 'пароль' in low or 'user' in low:
-            hint = 'нужны логин/пароль пользователя ИБ (настройки базы)'
-        elif 'различаются версии' in low or 'верси' in low:
-            hint = 'версия платформы не совпадает с версией сервера'
-        out.update({'error': msg[:600], 'hint': hint, 'stage': 'connect'})
-        return out
+        # файловая база с активными сеансами: «...используйте 8.3.27.1688» —
+        # перерегистрируем comcntr.dll именно названной версии и подключаемся снова
+        m = _ACTIVE_SESS_RE.search(msg)
+        if m:
+            want_v = m.group(1)
+            exe_fix = _find_platform_by_version(want_v)
+            if exe_fix and _version_of(exe_fix) != _version_of(use_exe):
+                err2 = ensure_connector(exe_fix)
+                if not err2:
+                    try:
+                        conn = dyn.Dispatch(prog).Connect(cs)
+                        use_exe = exe_fix
+                        out['com_platform'] = use_exe
+                        out['version_fixed'] = want_v
+                    except Exception as e2:        # noqa: BLE001
+                        msg = str(e2)
+        if conn is None:
+            hint = ''
+            low = msg.lower()
+            if 'идентификация' in low or 'пароль' in low or 'user' in low:
+                hint = 'нужны логин/пароль пользователя ИБ (настройки базы)'
+            elif 'различаются версии' in low or 'верси' in low:
+                hint = 'версия платформы не совпадает с версией сервера'
+            out.update({'error': msg[:600], 'hint': hint, 'stage': 'connect'})
+            return out
     md = None
     try:
         md = conn.Metadata
@@ -522,13 +561,15 @@ def _detect_server_version_sync(connect: str, user: str = '', pwd: str = '', exe
 
 
 def probe_async(connect: str, user: str = '', pwd: str = '', exe: str = '',
-                timeout: float = 90.0, want_users: bool = True) -> dict:
+                timeout: float = 90.0, want_users: bool = True,
+                base_version: str = '') -> dict:
     """probe() с жёстким таймаутом: COM может висеть на недоступном сервере."""
     box: dict = {}
 
     def run():
         try:
-            box.update(probe(connect, user, pwd, exe, want_users=want_users))
+            box.update(probe(connect, user, pwd, exe, want_users=want_users,
+                             base_version=base_version))
         except Exception as e:                     # noqa: BLE001
             box.update({'ok': False, 'error': str(e)[:400], 'stage': 'probe'})
 
