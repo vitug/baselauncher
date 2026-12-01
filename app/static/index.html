@@ -1072,7 +1072,7 @@ function recentRows(rec){
 }
 /* содержимое активной вкладки с учётом поиска и фильтра по платформе */
 function tabView(){
-  if(TAB==='tools') return {html:toolsRows(), n:TOOLS.length,
+  if(TAB==='tools') return {html:toolsRows(), n:TOOLS_SHOWN,
     empty:'пусто — добавьте папку или скрипт кнопкой «＋ добавить»'};
   const ql=q.toLowerCase();
   const okText=b=>(b.name+' '+(b.path||'')+' '+(b.ws||'')+' '+(b.server||'')+' '+(b.ref||'')+' '+(b.descr||'')).toLowerCase().includes(ql);
@@ -1089,7 +1089,7 @@ function tabView(){
           empty:TAB==='open'?'нет открытых баз':'в избранном пусто — отметьте базу звёздочкой'};
 }
 /* ---------- Инструменты: заданные папки и скрипты ---------- */
-let TOOLS=[];
+let TOOLS=[]; let TOOLS_SHOWN=0;   // сколько инструментов реально видно (после поиска)
 let TOPEN=new Set((()=>{try{return JSON.parse(localStorage.getItem('bl_topen'))||[]}catch(e){return []}})()); let TL_EDIT=null;
 async function loadTools(){
   try{ const r=await fetch('/api/tools'); TOOLS=(await r.json()).tools||[] }catch(e){}
@@ -1112,7 +1112,7 @@ function toolsRows(){
   // две захардкоженные группы по типу: «Папки» (kind=folder) и «Скрипты» (остальное)
   const G=[['Папки','folder'],['Скрипты','other']];
   const by=t=>t.kind==='folder'?'folder':'other';
-  let html='';
+  let html=''; let n=0;
   G.forEach(([g,k])=>{
     const items=TOOLS.filter(t=>by(t)===k&&okT(t)).sort((a,b)=>a.name.localeCompare(b.name));
     if(!items.length && !TOOLS.some(t=>by(t)===k)) return; // раздела вообще нет — не рисуем
@@ -1121,7 +1121,9 @@ function toolsRows(){
       <span class="pt-arrow" onclick="tglT('${g}')">${open?'▼':'▶'}</span>
       <b style="margin-left:6px" onclick="tglT('${g}')">${g}</b> <span class="cnt">${items.length}</span></td></tr>`;
     if(open||ql) items.forEach(t=>{ html+=toolRow(t) });
+    n+=items.length;   // счётчик видимости — по наличию элементов, не по раскрытости групп
   });
+  TOOLS_SHOWN=n;
   return add+html;
 }
 function tglT(p){ if(TOPEN.has(p))TOPEN.delete(p); else TOPEN.add(p);
@@ -1434,13 +1436,20 @@ function render(){
     shown=countBases(tree['/'])+noFolder.length;
   }
   /* пусто на экране, но базы есть: частая причина — активный фильтр/поиск.
-     Пишем это прямо в пустом состоянии, иначе выглядит как «избранное пропало». */
+     Пишем это прямо в пустом состоянии, иначе выглядит как «избранное пропало».
+     Одна и та же подсказка для ВСЕХ вкладок: «в <вкладке> N …, но их скрывает поиск · сбросить». */
   const favAll=STATE.bases.filter(b=>b.fav).length;
+  const tabTotal={all:STATE.bases.length, fav:favAll,
+                  open:(STATE.sessions||[]).length?(STATE.bases.filter(b=>b.running)).length:0,
+                  recent:(STATE.recent||[]).length, tools:(TOOLS||[]).length}[TAB]||0;
+  const tabName={all:'общем списке', fav:'избранном', open:'открытых', recent:'недавних', tools:'инструментах'}[TAB]||'списке';
+  const tabUnits={all:'баз', fav:'баз', open:'открытых баз', recent:'запусков', tools:'пунктов'}[TAB]||'баз';
   let emptyTxt=(TAB!=='all')?(T.empty||'пусто'):'ничего не найдено';
   let emptyHtml=null;
   if(!shown){
-    if(TAB==='fav'&&favAll&&(searching||fam!=='all')){
-      emptyHtml='в избранном '+favAll+' баз, но их скрывает '+(searching?'поиск «'+esc(q.trim())+'»':'фильтр')
+    if(tabTotal&&(searching||fam!=='all')){
+      emptyHtml='в '+tabName+' '+tabTotal+' '+tabUnits+', но их скрывает '
+        +(searching?'поиск «'+esc(q.trim())+'»':'фильтр')
         +' · <a href="#" onclick="clearFilter();return false">сбросить</a>';
     } else if(TAB==='fav'&&!favAll){
       emptyTxt='в избранном пусто — звёздочка ☆ слева от имени базы добавляет её сюда';
