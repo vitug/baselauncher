@@ -8,32 +8,45 @@
 """
 import json
 import os
+import http.client
 import subprocess
 import sys
 import time
-import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 PORT = int(os.environ.get('BL_PORT') or 8797)
 BASE = 'http://127.0.0.1:%d' % PORT
-OP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+# ВНИМАНИЕ: urllib.request.build_opener() здесь НЕЛЬЗЯ — под uv-сборкой CPython
+# (env/Scripts/python) он падает нативно «OPENSSL_Uplink: no OPENSSL_Applink»
+# (создание HTTPSHandler/SSLContext), и boot.py молча умирает на старте —
+# после /api/restart сервер не поднимается. Поэтому чистый http.client: 127.0.0.1,
+# без прокси и без ssl.
 PYTHONW = Path(sys.executable).with_name('pythonw.exe')
 
 
-def state(timeout=1.5):
+def _req(method, path, body=None, timeout: float = 3):
+    """Запрос к локальному серверу → (dict|None). None — сервер не отвечает."""
     try:
-        return json.loads(OP.open(BASE + '/api/state', timeout=timeout).read().decode())
+        c = http.client.HTTPConnection('127.0.0.1', PORT, timeout=timeout)
+        c.request(method, path, body=body or b'{}',
+                  headers={'Content-Type': 'application/json'})
+        r = c.getresponse()
+        data = r.read().decode()
+        c.close()
+        return json.loads(data) if data else {}
     except Exception:                                          # noqa: BLE001
         return None
 
 
+def state(timeout=1.5):
+    return _req('GET', '/api/state', timeout=timeout)
+
+
 def post(path, timeout=45):
-    req = urllib.request.Request(BASE + path, data=b'{}',
-                                 headers={'Content-Type': 'application/json'}, method='POST')
     try:
-        return json.loads(OP.open(req, timeout=timeout).read().decode())
-    except Exception as e:                                     # noqa: BLE001
+        return _req('POST', path, timeout=timeout) or {}
+    except Exception as e:                                      # noqa: BLE001
         return {'error': f'{type(e).__name__}: {str(e)[:80]}'}
 
 
