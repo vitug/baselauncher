@@ -14,6 +14,7 @@
 import re
 import hashlib
 import json
+import os
 import tempfile
 import threading
 import time
@@ -1396,6 +1397,20 @@ def call_tool(name: str, args: dict) -> dict:
     except Exception as e:                        # noqa: BLE001  — наружу текстом, не 500
         res = _err(f'{type(e).__name__}: {e}')
     res['meta'] = {'tool': name, 'ms': int((time.time() - t0) * 1000)}
+    # аудит: если сервер умрёт на чужом вызове, в audit.log останется ВИНОВНИК
+    # (последний tools/call перед смертью) — иначе POST /mcp в логах анонимен.
+    try:
+        from core.paths import DATA_DIR as _d
+        with open(os.path.join(_d, 'audit.log'), 'a', encoding='utf-8') as _af:
+            _af.write(json.dumps({
+                'ts': time.strftime('%Y-%m-%dT%H:%M:%S'),
+                'action': 'tools/call',
+                'detail': {'tool': name,
+                           'base': args.get('base') if isinstance(args, dict) else None,
+                           'ok': not res.get('isError'), 'ms': res['meta']['ms']},
+            }, ensure_ascii=False) + '\n')
+    except Exception:                                         # noqa: BLE001
+        pass
     return res
 
 

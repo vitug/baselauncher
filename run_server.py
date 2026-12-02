@@ -18,6 +18,18 @@ os.chdir(os.path.dirname(os.path.abspath(__file__)))
 # первом же TLS-запросе (netcheck веб-базы и т.п.). Вычищаем до import ssl.
 os.environ.pop('SSLKEYLOGFILE', None)
 
+# Faulthandler: нативные крэши (access violation в COM/1С-DLL, abort из OpenSSL)
+# иначе убивают pythonw МОЛЧА — ни трейсбека, ни дампа, «сервер просто завис/упал».
+# Дамп стеков всех потоков пишется в data/logs/crash.log (перезаписывается).
+try:
+    import faulthandler
+    from core.paths import DATA_DIR as _crashdir
+    os.makedirs(_crashdir, exist_ok=True)
+    _cf = open(os.path.join(_crashdir, 'crash.log'), 'a', encoding='utf-8', buffering=1)
+    faulthandler.enable(file=_cf, all_threads=True)
+except Exception:                                                 # noqa: BLE001
+    pass
+
 # Автозапуск идёт через pythonw.exe (без окна консоли): там sys.stdout/sys.stderr == None,
 # и uvicorn с дефолтным логгером падает на попытке писать в них. Подменяем на файл.
 if sys.stdout is None or sys.stderr is None:
