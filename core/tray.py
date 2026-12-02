@@ -155,11 +155,17 @@ def _run(port: int):
                 _state['error'] = f'открыть в браузере: {e}'
         elif cmd == ID_QUIT:
             # полный выход: сервер сам закроет окно, уберёт иконку и завершит процесс
+            # ВНИМАНИЕ: urllib.request.build_opener() здесь НЕЛЬЗЯ — под uv-питоном
+            # env/ он роняет процесс НАТИВНО (OPENSSL_Uplink: no OPENSSL_Applink,
+            # диалог об ошибке, except не спасает). Только http.client — 127.0.0.1,
+            # без прокси и без ssl.
             try:
-                import urllib.request
-                op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-                op.open(urllib.request.Request('http://127.0.0.1:%d/api/quit' % port,
-                                               data=b'{}', method='POST'), timeout=5)
+                import http.client
+                c = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
+                c.request('POST', '/api/quit', body=b'{}',
+                          headers={'Content-Type': 'application/json'})
+                c.getresponse().read()
+                c.close()
             except Exception:
                 hotkey.close_starter(port)          # сервер уже недоступен — хотя бы окно
                 remove_icon()

@@ -15,28 +15,42 @@ MCP — часть приложения: инструменты живут в с
 import json
 import os
 import sys
-import urllib.error
-import urllib.request
+import http.client
 
 URL = os.environ.get('BL_URL') or f"http://127.0.0.1:{os.environ.get('BL_PORT', '8797')}/mcp"
-OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))   # без WinINET-прокси
+# ВНИМАНИЕ: urllib.request.build_opener() здесь НЕЛЬЗЯ — под uv-питоном env/ он
+# роняет процесс НАТИВНО (OPENSSL_Uplink: no OPENSSL_Applink). Только http.client
+# на 127.0.0.1 — без прокси и без ssl. BL_URL с другим хостом/https не поддерживается.
+
+
+def _post(payload: bytes, timeout: float = 600):
+    """POST на /mcp через http.client → (status, body|None)."""
+    host = '127.0.0.1'
+    port = int(os.environ.get('BL_PORT', '8797'))
+    path = '/mcp'
+    c = http.client.HTTPConnection(host, port, timeout=timeout)
+    c.request('POST', path, body=payload,
+              headers={'Content-Type': 'application/json',
+                       'Accept': 'application/json'})
+    r = c.getresponse()
+    body = r.read().decode('utf-8', 'replace')
+    st, code = r.status, None
+    c.close()
+    return st, body
 
 
 def forward(msg):
     data = json.dumps(msg, ensure_ascii=False).encode('utf-8')
-    req = urllib.request.Request(URL, data=data,
-                                 headers={'Content-Type': 'application/json',
-                                          'Accept': 'application/json'})
     try:
-        raw = OPENER.open(req, timeout=600).read().decode('utf-8')
-        return json.loads(raw) if raw.strip() else None
-    except urllib.error.HTTPError as e:
-        body = e.read().decode('utf-8', 'replace')
-        try:
-            return json.loads(body)
-        except ValueError:
-            return {'jsonrpc': '2.0', 'id': msg.get('id'),
-                    'error': {'code': -32603, 'message': f'HTTP {e.code}: {body[:400]}'}}
+        st, body = _post(data)
+        if st >= 400:
+            try:
+                return json.loads(body)
+            except ValueError:
+                return {'jsonrpc': '2.0', 'id': msg.get('id'),
+                        'error': {'code': -32603,
+                                  'message': f'HTTP {st}: {body[:400]}'}}
+        return json.loads(body) if body.strip() else None
     except Exception as e:                                            # noqa: BLE001
         rid = msg.get('id')
         return ({'jsonrpc': '2.0', 'id': rid,
