@@ -7,7 +7,7 @@ if not exist "%PY%" set PY=pythonw.exe
 curl -s --noproxy "*" -o nul http://127.0.0.1:8797/api/state
 if errorlevel 1 (
   echo Starting BaseLauncher server...
-  start "" /d "%ROOT%" "%PY%\pythonw.exe" boot.py
+  start "" /d "%ROOT%" "%PY%" boot.py
   timeout /t 6 /nobreak >nul
 )
 curl -s --noproxy "*" -X POST http://127.0.0.1:8797/api/starter/focus -H "Content-Type: application/json" -d "{}" -o nul
