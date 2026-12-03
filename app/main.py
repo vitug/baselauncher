@@ -1520,6 +1520,7 @@ def settings_get():
     return {'share_root': cfg.get('share_root') or platforms_share._share_root(),
             'special_share': sp_share,
             'special_dir': sp_local or str(platforms_share._special_local_default()),
+            'toolkit': cfg.get('toolkit') or {},
             'checkers': cfg.get('checkers') or [],
             'integrations': cfg.get('integrations') or []}
 
@@ -1537,6 +1538,14 @@ async def settings_save(req: Request):
                 cfg[f] = v
             else:
                 cfg.pop(f, None)
+    # тулкит хранилища: {dir, python, platform_dir, library_map}
+    if isinstance(body.get('toolkit'), dict):
+        tk = {}
+        for f in ('dir', 'python', 'platform_dir', 'library_map'):
+            v = str(body['toolkit'].get(f) or '').strip()
+            if v:
+                tk[f] = v
+        cfg['toolkit'] = tk
     # чекеры форм: [{id, name, platform, command, dump, mode, enabled, descr}]
     if isinstance(body.get('checkers'), list):
         keep = []

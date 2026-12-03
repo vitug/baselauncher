@@ -508,6 +508,17 @@ label .hint{font-weight:400;opacity:.55;font-size:11px;margin-left:6px}
   <input type="text" id="pg-splocal" placeholder="D:\storage1C\platforms">
   <div class="hint" style="margin-top:2px">Готовая платформа со шары копируется в эту папку и появляется в общем списке платформ (фоном, права администратора не нужны).</div>
 
+  <h3 style="margin:14px 0 4px">Тулкит хранилища (лок/анлок по подсистемам, поддержка)</h3>
+  <div class="hint" style="margin-bottom:6px">Каталог с <code>lock_unlock.py</code>/<code>convert.py</code> (захват объектов библиотек в хранилище, поддержка ParentConfigurations.bin). Оттуда же берётся карта библиотек (<code>library_map.json</code>), если не задана отдельная.</div>
+  <label>Каталог тулкита</label>
+  <input type="text" id="pg-tk-dir" placeholder="D:\update">
+  <label>Python для тулкита</label>
+  <input type="text" id="pg-tk-py" placeholder="D:\python\WPy64-31320\python\python.exe">
+  <label>Платформа (bin) для тулкита</label>
+  <input type="text" id="pg-tk-plat" placeholder="C:\Program Files\1cv8\8.3.27.2214\bin">
+  <label>Карта библиотек (library_map.json)</label>
+  <input type="text" id="pg-tk-map" placeholder="D:\update\library_map.json">
+
   <h3 style="margin:14px 0 4px">Чекеры форм перед заливкой</h3>
   <div class="hint" style="margin-bottom:6px">Прогоняются автоматически перед run_batch/заливкой форм. <b>Платформа</b>: 8.3 / 8.5 / mobile (мобильное приложение) / any — чекер применяется к базам этой платформы. <b>Режим</b>: «блокировать» — ошибки не пускают заливку, «предупреждать» — только показать. В команде подставляются <code>{file}</code> (Form.xml), <code>{batchfile}</code>/<code>{root}</code> (список заливаемых форм и корень), <code>{dump}</code> (поле «путь к дампу»).</div>
   <div id="pg-checkers"></div>
@@ -1854,6 +1865,8 @@ function openAppMenu(el){
 async function openProgSettings(){
   let s={};try{s=await (await fetch('/api/settings')).json()}catch(e){toast('не удалось прочитать настройки');return}
   $('pg-share').value=s.share_root||''; $('pg-spshare').value=s.special_share||''; $('pg-splocal').value=s.special_dir||'';
+  const tk=s.toolkit||{};
+  $('pg-tk-dir').value=tk.dir||''; $('pg-tk-py').value=tk.python||''; $('pg-tk-plat').value=tk.platform_dir||''; $('pg-tk-map').value=tk.library_map||'';
   pgRenderCheckers(s.checkers||[]); pgRenderIntegrations(s.integrations||[]);
   $('pgovl').classList.add('on'); $('pg-share').focus();
 }
@@ -1916,6 +1929,8 @@ function pgAddIntegration(){ pgRenderIntegrations([...PG_INTEGRATIONS,{id:'',nam
 async function saveProgSettings(){
   const body={share_root:$('pg-share').value.trim(),special_share:$('pg-spshare').value.trim(),
     special_dir:$('pg-splocal').value.trim(),
+    toolkit:{dir:$('pg-tk-dir').value.trim(),python:$('pg-tk-py').value.trim(),
+      platform_dir:$('pg-tk-plat').value.trim(),library_map:$('pg-tk-map').value.trim()},
     checkers:PG_CHECKERS, integrations:PG_INTEGRATIONS};
   const r=await fetch('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify(body)});

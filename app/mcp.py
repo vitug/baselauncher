@@ -15,12 +15,13 @@ import re
 import hashlib
 import json
 import os
+import sys
 import tempfile
 import threading
 import time
 from pathlib import Path
 
-from core import config, importer, launcher, procs, v8i_writer
+from core import config, importer, launcher, loadxml, procs, v8i_writer
 
 SERVER_NAME = 'baselauncher'
 SERVER_VERSION = '1.0.0'
@@ -1265,6 +1266,370 @@ def t_open_web(a: dict) -> dict:
     return _text({'ok': True, 'base': b['name'], 'url': b['ws']})
 
 
+# =====================================================================
+#  Хранилище по подсистемам (тулкит D:\update) + поддержка конфигурации
+# =====================================================================
+
+def _toolkit_cfg(a: dict | None = None) -> dict:
+    """Настройки тулкита хранилища (настройки программы): dir/python/platform_dir/library_map."""
+    from core import config
+    tk = dict((config.load() or {}).get('toolkit') or {})
+    if a:
+        for k in ('toolkit_dir', 'python', 'platform_dir', 'library_map'):
+            if a.get(k):
+                tk[k if k != 'toolkit_dir' else 'dir'] = str(a.get(k)).strip()
+    return tk
+
+
+def _base_dump_dir(b: dict, a: dict) -> Path:
+    """Каталог XML-выгрузки базы: аргумент dump_dir → our.dump_dir → <toolkit>/dumps/<имя>."""
+    our = b.get('our') or {}
+    d = (a.get('dump_dir') or our.get('dump_dir') or '').strip()
+    if not d:
+        tk = _toolkit_cfg(a)
+        if tk.get('dir'):
+            d = str(Path(tk['dir']) / 'dumps' / loadxml._safe_name(b['name']))
+    if not d:
+        raise ValueError('у базы нет каталога XML-выгрузки: задайте dump_dir у базы '
+                         '(set-настройки) или передайте dump_dir в вызове')
+    p = Path(d)
+    if not p.is_dir():
+        raise ValueError(f'каталога выгрузки нет на диске: {p} (сначала выгрузка конфигурации)')
+    return p
+
+
+_UUID_RE = re.compile(r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-'
+                      r'[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$')
+
+
+def _uuid_map(dump: Path) -> dict:
+    """uuid → полное имя объекта (Catalog.X, Subsystem.X…) по XML-выгрузке.
+
+    В некоторых форматах выгрузки (8.5) Content подсистем содержит uuid объектов,
+    а не имена. Скан топ-папок дампа: в каждом <Name>.xml первый дочерний элемент
+    несёт uuid=... и Properties/Name.
+    """
+    import re as _re
+    out = {}
+    if not dump.is_dir():
+        return out
+    heads = {'Catalogs': 'Catalog', 'Documents': 'Document', 'Journals': 'Journal',
+             'Enums': 'Enum', 'Reports': 'Report', 'DataProcessors': 'DataProcessor',
+             'ChartsOfCharacteristicTypes': 'ChartOfCharacteristicTypes',
+             'ChartsOfAccounts': 'ChartOfAccounts', 'ChartsOfCalculationTypes': 'ChartOfCalculationTypes',
+             'InformationRegisters': 'InformationRegister',
+             'AccumulationRegisters': 'AccumulationRegister',
+             'AccountingRegisters': 'AccountingRegister',
+             'CalculationRegisters': 'CalculationRegister',
+             'BusinessProcesses': 'BusinessProcess', 'Tasks': 'Task',
+             'ExchangePlans': 'ExchangePlan', 'Sequences': 'Sequence',
+             'CommonModules': 'CommonModule', 'CommonForms': 'CommonForm',
+             'CommonCommands': 'CommonCommand', 'CommonPictures': 'CommonPicture',
+             'CommonTemplates': 'CommonTemplate', 'Roles': 'Role', 'ScheduledJobs': 'ScheduledJob',
+             'SettingsStorages': 'SettingsStorage', 'FunctionalOptions': 'FunctionalOption',
+             'FunctionalOptionsParameters': 'FunctionalOptionParameter',
+             'DefinedTypes': 'DefinedType', 'EventSubscriptions': 'EventSubscription',
+             'SessionParameters': 'SessionParameter', 'WebServices': 'WebService',
+             'HTTPServices': 'HTTPService', 'WSReferences': 'WSReference',
+             'Constant': 'Constant', 'Constants': 'Constant'}
+    uuid_re = _re.compile(r'uuid="([0-9a-fA-F-]{36})"')
+    name_re = _re.compile(r'<Name>([^<]+)</Name>')
+    for d, kind in heads.items():
+        top = dump / d
+        if not top.is_dir():
+            continue
+        files = list(top.glob('*.xml'))
+        for sub in top.iterdir():
+            if sub.is_dir():
+                files += list(sub.glob('*.xml'))[:2]   # формы/макеты не нужны — только сам объект
+        for f in files:
+            try:
+                head = f.open(encoding='utf-8', errors='ignore').read(4000)
+            except OSError:
+                continue
+            mu = uuid_re.search(head)
+            mn = name_re.search(head)
+            if mu and mn:
+                out[mu.group(1).lower()] = f'{kind}.{mn.group(1).strip()}'
+    # карта uuid → имя из ConfigDumpInfo.xml (name ↔ id)
+    cdi = dump / 'ConfigDumpInfo.xml'
+    if cdi.is_file():
+        try:
+            txt = cdi.read_text(encoding='utf-8', errors='ignore')
+            for name, uid in re.findall(r'<Metadata name="([^"]+)" id="([0-9a-f-]{36})"', txt):
+                out.setdefault(uid.lower(), name)
+        except OSError:
+            pass
+    return out
+
+
+def t_list_subsystems(a: dict) -> dict:
+    """Подсистемы из XML-выгрузки базы + объекты в них.
+
+    Без subsystem — список всех подсистем верхнего уровня (имя, синоним, сколько объектов
+    и вложенных подсистем). С subsystem — содержимое: объекты (Catalog.X, ОбщийМодуль.X…)
+    и вложенные подсистемы (рекурсивно по include_subsystems=true). Парсинг — из тулкита
+    хранилища (config_common.parse_subsystem_xml / collect_subsystem_objects).
+    """
+    import importlib.util
+    st = _state()
+    b = _resolve(st, str(a.get('base') or ''))
+    dump = _base_dump_dir(b, a)
+    subs = dump / 'Subsystems'
+    if not subs.is_dir():
+        return _err(f'в выгрузке нет папки Subsystems: {subs} (выгрузка оборвана?)')
+    tk = _toolkit_cfg(a)
+    tdir = tk.get('dir')
+    if not tdir or not (Path(tdir) / 'config_common.py').is_file():
+        return _err('парсер подсистем — в тулките хранилища (настройки программы → '
+                    '«Тулкит хранилища», каталог с config_common.py)')
+    spec = importlib.util.spec_from_file_location('bl_toolkit_common',
+                                                  str(Path(tdir) / 'config_common.py'))
+    assert spec and spec.loader
+    cc = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cc)
+    want = (a.get('subsystem') or '').strip()
+    files = {f.stem: f for f in subs.glob('*.xml')}
+    if not files:
+        return _err(f'в {subs} нет .xml подсистем')
+
+    def _read(xml: Path):
+        try:
+            name, content, children, in_ci = cc.parse_subsystem_xml(xml)
+        except Exception as e:                                 # noqa: BLE001
+            return None
+        syn = ''
+        try:
+            from xml.etree import ElementTree as ET
+            root = cc.strip_namespaces(ET.parse(xml)).getroot()
+            c = root.find('.//Properties/Synonym/Item/Content') \
+                or root.find('.//Properties/Synonym/item/content')
+            if c is not None and (c.text or '').strip():
+                syn = c.text.strip()
+        except Exception:                                      # noqa: BLE001
+            pass
+        return (name or xml.stem), syn, content, children, in_ci
+
+    if want:
+        f = files.get(want) or files.get(loadxml._safe_name(want))
+        if not f:
+            return _err(f'подсистемы {want!r} нет в {subs} (есть {sorted(files)[:30]}…)')
+        name, syn, objs, children, in_ci = _read(f) or (want, '', [], [], False)
+        if a.get('include_subsystems', True):
+            try:
+                objs = sorted(cc.collect_subsystem_objects(subs, want,
+                                                           translate_content=True))
+            except Exception as e:                              # noqa: BLE001
+                return _err(f'collect_subsystem_objects: {e}')
+        else:
+            objs = sorted(set(objs))
+        # в 8.5-выгрузках Content содержит uuid объектов — резолвим в имена
+        unresolved = 0
+        if objs and _UUID_RE.match(objs[0]):
+            umap = _uuid_map(dump)
+            seen = set()
+            fixed = []
+            for o in objs:
+                n = umap.get(o.lower(), o)
+                if n == o and _UUID_RE.match(o):
+                    unresolved += 1
+                if n not in seen:
+                    seen.add(n)
+                    fixed.append(n)
+            objs = sorted(fixed)
+        return _text({'ok': True, 'base': b['name'], 'subsystem': name, 'synonym': syn,
+                      'objects': objs, 'count': len(objs), 'child_subsystems': children,
+                      'uuid_unresolved': unresolved,
+                      'include_in_command_interface': in_ci, 'dump': str(dump)})
+    out = []
+    for stem, f in sorted(files.items()):
+        r = _read(f)
+        if not r:
+            continue
+        name, syn, objs, children, in_ci = r
+        out.append({'name': name, 'synonym': syn, 'objects': len(objs),
+                    'child_subsystems': len(children),
+                    'include_in_command_interface': in_ci})
+    out.sort(key=lambda x: -x['objects'])
+    return _text({'ok': True, 'base': b['name'], 'count': len(out), 'subsystems': out[:400],
+                  'dump': str(dump)})
+
+
+def t_lock_library(a: dict) -> dict:
+    """Захват/освобождение объектов библиотеки (набора подсистем) в хранилище конфигурации.
+
+    Обёртка над тулкитом D:\\update (настройки программы → тулкит): список объектов
+    библиотеки собирается по XML-выгрузке базы (рекурсивный обход подсистем),
+    общие объекты (макросы из library_map) исключаются. mode:
+      lock — захват (перед ним update из хранилища, после — UpdateDBCfg);
+      unlock — отмена захвата (-force: правки в незахваченных объектах теряются!);
+      list — пробный список объектов БЕЗ захвата (обязательный шаг перед lock);
+      libraries — что есть в карте библиотек (library_map.json).
+    """
+    import subprocess
+    tk = _toolkit_cfg(a)
+    tdir, py = tk.get('dir'), tk.get('python')
+    lmap = tk.get('library_map') or str(Path(tdir) / 'library_map.json') if tdir else ''
+    mode = str(a.get('mode') or 'lock').strip().lower()
+    if mode == 'libraries':
+        if not tdir or not Path(lmap).is_file():
+            return _err('тулкит хранилища не настроен: настройки программы → '
+                        '«Тулкит хранилища» (dir с lock_unlock.py и library_map.json)')
+        try:
+            data = json.loads(Path(lmap).read_text(encoding='utf-8-sig'))
+        except OSError as e:
+            return _err(f'не читается карта библиотек {lmap}: {e}')
+        libs = {k: v.get('top_subsystems') or [] for k, v in (data.get('libraries') or {}).items()}
+        return _text({'ok': True, 'library_map': lmap, 'libraries': libs,
+                      'shared_objects_macros': data.get('shared_objects_macros') or []})
+    st = _state()
+    b = _resolve(st, str(a.get('base') or ''))
+    if not tdir or not Path(tdir).is_dir():
+        return _err('тулкит хранилища не настроен: настройки программы → '
+                    '«Тулкит хранилища» (dir с lock_unlock.py)')
+    if mode not in ('lock', 'unlock', 'list'):
+        return _err("mode должен быть lock | unlock | list | libraries")
+    library = str(a.get('library') or '').strip()
+    if not library:
+        return _err('укажите library (имя из карты библиотек; mode=libraries — список)')
+    storage = b.get('storage') or {}
+    if not storage.get('dir'):
+        return _err('у базы не задано хранилище (set_storage), а lock/unlock без него бессмыслен')
+    our = b.get('our') or {}
+    dump_dir = _base_dump_dir(b, a)
+    cmd = [py or sys.executable, str(Path(tdir) / 'lock_unlock.py'), mode,
+           '--connection', str(b.get('connect') or ''),
+           '--repo-url', storage.get('dir') or '',
+           '--repo-user', storage.get('user') or '',
+           '--repo-password', storage.get('password') or '',
+           '--db-user', str(a.get('db_user') or b.get('user_cfg') or b.get('user') or ''),
+           '--db-password', str(a.get('db_password') or b.get('pwd') or ''),
+           '--library', library,
+           '--library-map', lmap,
+           '--subsystems-folder', str(dump_dir / 'Subsystems'),
+           '--dump-folder', str(dump_dir)]
+    if tk.get('platform_dir'):
+        cmd += ['--platform-dir', tk['platform_dir']]
+    if a.get('auto_dump', mode in ('lock', 'unlock')):
+        cmd.append('--auto-dump')
+    if a.get('include_shared'):
+        cmd.append('--include-shared')
+    if a.get('no_filter_redundant'):
+        cmd.append('--no-filter-redundant')
+    if mode == 'lock' and a.get('no_update_before'):
+        cmd.append('--no-update-before')
+    timeout = max(60.0, min(float(a.get('timeout') or 1800), 7200.0))
+    env = {k: v for k, v in os.environ.items()
+           if not k.lower().startswith(('http_proxy', 'https_proxy', 'no_proxy', 'path'))}
+    env['PATH'] = r'C:\Windows\System32;C:\Windows'
+    env['PYTHONIOENCODING'] = 'utf-8'
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+                           cwd=str(tdir), env=env)
+    except subprocess.TimeoutExpired:
+        return _err(f'тулкит не завершился за {timeout:.0f} с (выгрузка больших конфигураций '
+                    'долго — увеличьте timeout)')
+    out = (p.stdout or '')[-6000:] + '\n' + (p.stderr or '')[-1500:]
+    # проверка по логам платформы: код возврата у 1cv8 малоинформативен
+    logs_dir = Path(tdir) / '1c_logs'
+    repo_ok = 'успешно завершен' in out or 'успешно завершена' in out
+    return _text({'ok': p.returncode == 0 and repo_ok, 'exit': p.returncode,
+                  'mode': mode, 'library': library, 'base': b['name'],
+                  'output': out.strip(), 'platform_logs': str(logs_dir),
+                  'objects_file': str(logs_dir / 'objects_list.xml'),
+                  'note': 'финальная проверка — логи в 1c_logs (Объект захвачен/Отмена захвата), '
+                          'затем окно «Хранилище конфигурации» в Конфигураторе'})
+
+
+def t_support_config(a: dict) -> dict:
+    """Поддержка конфигурации (ParentConfigurations.bin — платформа выгружает только в бинарном виде).
+
+    Конвертация bin ↔ JSON тулкитом D:\\update (convert.py): action:
+      status — bin → JSON и сводка: какие конфигурации-поставщики, версии, сколько объектов
+               и с каким вариантом поддержки (0=NOT_EDITABLE, 1=WITH_SUPPORT, 2=REMOVED);
+      fix    — то же + исправление конфликтов NOT_EDITABLE (5 волн тулкита: конфликты,
+               чужие объекты, наследование от предков, принудительно, общие объекты);
+      apply  — правленный JSON → bin (бэкап старого bin рядом) и загрузка в базу
+               (/LoadConfigFromFiles -Files "Ext\\ParentConfigurations.bin").
+    Работает по XML-выгрузке базы (dump_dir): bin берётся <dump>/Ext/ParentConfigurations.bin.
+    """
+    import subprocess
+    import shutil
+    st = _state()
+    b = _resolve(st, str(a.get('base') or ''))
+    tk = _toolkit_cfg(a)
+    tdir, py = tk.get('dir'), tk.get('python')
+    if not tdir or not Path(tdir).is_dir():
+        return _err('тулкит хранилища не настроен: настройки программы → «Тулкит хранилища»')
+    action = str(a.get('action') or 'status').strip().lower()
+    if action not in ('status', 'fix', 'apply'):
+        return _err("action должен быть status | fix | apply")
+    dump = _base_dump_dir(b, a)
+    bin_f = dump / 'Ext' / 'ParentConfigurations.bin'
+    if not bin_f.is_file() and action != 'apply':
+        return _err(f'нет {bin_f} — сначала выгрузка конфигурации (run_batch /DumpConfigToFiles '
+                    'или lock_library с auto_dump)')
+    json_f = dump / 'ParentConfigurations.json'
+    lmap = tk.get('library_map') or str(Path(tdir) / 'library_map.json')
+
+    def _run_conv(args: list) -> tuple:
+        env = {k: v for k, v in os.environ.items() if not k.lower().startswith('http')}
+        env['PYTHONIOENCODING'] = 'utf-8'
+        p = subprocess.run([py or sys.executable, str(Path(tdir) / 'convert.py')] + args,
+                           capture_output=True, text=True, timeout=300, cwd=str(tdir), env=env)
+        return p.returncode, ((p.stdout or '') + (p.stderr or ''))[-3000:]
+
+    if action in ('status', 'fix'):
+        args = ['to-json', str(bin_f), str(json_f),
+                '--config-dump', str(dump / 'ConfigDumpInfo.xml'),
+                '--subsystems-folder', str(dump / 'Subsystems'),
+                '--library-map', lmap, '--config-root', str(dump)]
+        if action == 'fix':
+            args.append('--fix-conflicts')
+        code, out = _run_conv(args)
+        if code != 0:
+            return _err(f'convert.py exit {code}:\n{out}')
+        try:
+            data = json.loads(json_f.read_text(encoding='utf-8'))
+        except (OSError, ValueError) as e:
+            return _err(f'JSON не читается ({json_f}): {e}')
+        cfgs = []
+        for c in (data.get('configurations') or data if isinstance(data, list) else []):
+            if not isinstance(c, dict):
+                continue
+            objs = c.get('objects') or {}
+            variants = {}
+            for v in (objs.values() if isinstance(objs, dict) else []):
+                s = str(v.get('support', v) if isinstance(v, dict) else v)
+                variants[s] = variants.get(s, 0) + 1
+            cfgs.append({'name': c.get('name'), 'version': c.get('version'),
+                         'provider': c.get('provider'), 'objects': len(objs), 'variants': variants})
+        return _text({'ok': True, 'base': b['name'], 'action': action,
+                      'json_file': str(json_f), 'configurations': cfgs,
+                      'output': out.strip()[-1500:]})
+    # apply: JSON → bin → загрузка в базу
+    src_json = Path(a.get('json') or json_f)
+    if not src_json.is_file():
+        return _err(f'нет JSON поддержки {src_json} (сначала status/fix)')
+    if bin_f.is_file():                       # бэкап старого bin
+        bak = bin_f.with_name(bin_f.name + '.bak_' + time.strftime('%Y%m%d_%H%M%S'))
+        shutil.copy2(bin_f, bak)
+    code, out = _run_conv(['to-bin', str(src_json), str(bin_f)])
+    if code != 0:
+        return _err(f'convert.py to-bin exit {code}:\n{out}')
+    # загрузка bin в базу: частичная загрузка только этого файла (как load_support_bin.cmd)
+    res = t_run_batch({'base': b['guid'], 'skip_checkers': True,
+                       'extra_keys': [f'/LoadConfigFromFiles"{dump}"'],
+                       'files': ['Ext/ParentConfigurations.bin'],
+                       'root': str(dump), 'timeout': a.get('timeout') or 1800})
+    try:
+        load_res = json.loads(res['content'][0]['text']) if isinstance(res, dict) else {}
+    except (KeyError, IndexError, ValueError):
+        load_res = {'raw': str(res)[:500]}
+    return _text({'ok': True, 'convert': out.strip()[-800:], 'bin': str(bin_f),
+                  'load': load_res})
+
+
 TOOLS = [
     ('launcher_status', 'Состояние BaseLauncher: версия, путь конфига, сколько баз/папок/платформ, '
      'число открытых сеансов, платформы по умолчанию.', {}, t_status),
@@ -1468,6 +1833,47 @@ TOOLS = [
      {'limit': {'type': 'integer', 'description': 'по умолчанию 15'}}, t_recent),
     ('open_web', 'Открыть веб-базу (ws=) в браузере по умолчанию.',
      {'base': {'type': 'string'}}, t_open_web),
+    ('list_subsystems', 'Подсистемы из XML-выгрузки базы и объекты в них. Без subsystem — все '
+     'подсистемы (имя, синоним, число объектов и вложенных); с subsystem — список объектов '
+     '(Catalog.X, ОбщийМодуль.X…) с рекурсивным обходом вложенных подсистем. Источник — '
+     'каталог Subsystems из дампа базы (dump_dir базы или аргумент).',
+     {'base': {'type': 'string'}, 'subsystem': {'type': 'string',
+                  'description': 'имя подсистемы — тогда вернуть её объекты'},
+      'dump_dir': {'type': 'string', 'description': 'каталог XML-выгрузки (по умолчанию — у базы)'},
+      'include_subsystems': {'type': 'boolean', 'description': 'вложить объекты дочерних подсистем (по умолчанию true)'}},
+     t_list_subsystems),
+    ('lock_library', 'Захват/освобождение объектов библиотеки (набора подсистем) в хранилище '
+     'конфигурации — обёртка тулкита обновлений (настройки программы → «Тулкит хранилища»: '
+     'dir с lock_unlock.py, python, platform_dir, library_map). Список объектов собирается '
+     'по XML-выгрузке базы, общие объекты (макросы library_map) исключаются. mode=lock — '
+     'захват (update из хранилища до, UpdateDBCfg после); unlock — отмена захвата (-force: '
+     'локальные правки незахваченных объектов теряются!); list — пробный список объектов '
+     'без захвата (обязателен перед lock: десятки тысяч объектов = захват всей конфигурации); '
+     'libraries — карта библиотек из library_map.json. У базы должно быть задано хранилище '
+     '(set_storage). Логи 1cv8 — <тулкит>/1c_logs, финал «успешно завершен(а)».',
+     {'base': {'type': 'string'}, 'library': {'type': 'string'}, 'mode': {'type': 'string',
+                  'description': 'lock | unlock | list | libraries (по умолчанию lock)'},
+      'auto_dump': {'type': 'boolean', 'description': 'свежая выгрузка конфигурации перед операцией (по умолчанию true для lock/unlock)'},
+      'dump_dir': {'type': 'string'}, 'include_shared': {'type': 'boolean'},
+      'no_filter_redundant': {'type': 'boolean'}, 'no_update_before': {'type': 'boolean'},
+      'db_user': {'type': 'string'}, 'db_password': {'type': 'string'},
+      'toolkit_dir': {'type': 'string'}, 'python': {'type': 'string'},
+      'platform_dir': {'type': 'string'}, 'library_map': {'type': 'string'},
+      'timeout': {'type': 'number'}}, t_lock_library),
+    ('support_config', 'Поддержка конфигурации (ParentConfigurations.bin — платформа выгружает '
+     'только в бинарном виде, текстового вида нет). Конвертация bin ↔ JSON тулкитом '
+     'обновлений (convert.py). action=status — bin → JSON и сводка по конфигурациям-'
+     'поставщикам (имя, версия, объекты, варианты поддержки 0=NOT_EDITABLE/1=WITH_SUPPORT/'
+     '2=REMOVED); fix — то же + исправление конфликтов NOT_EDITABLE (5 волн тулкита); '
+     'apply — правленный JSON → bin (бэкап старого bin рядом) + загрузка в базу через '
+     '/LoadConfigFromFiles -Files "Ext\\ParentConfigurations.bin". Работает по XML-выгрузке '
+     'базы (dump_dir): bin — <dump>/Ext/ParentConfigurations.bin.',
+     {'base': {'type': 'string'}, 'action': {'type': 'string',
+                  'description': 'status | fix | apply (по умолчанию status)'},
+      'dump_dir': {'type': 'string'}, 'json': {'type': 'string',
+                  'description': 'свой JSON для apply (по умолчанию <dump>/ParentConfigurations.json)'},
+      'toolkit_dir': {'type': 'string'}, 'python': {'type': 'string'},
+      'library_map': {'type': 'string'}, 'timeout': {'type': 'number'}}, t_support_config),
 ]
 
 TOOL_MAP = {name: (desc, schema, fn) for name, desc, schema, fn in TOOLS}
@@ -1478,6 +1884,7 @@ REQUIRED = {
     'delete_base': ['base'], 'dryrun': ['base'], 'open_web': ['base'],
     'close_sessions': ['base'],
     'add_base': ['name'], 'add_folder': ['name'], 'move_base': ['base', 'folder'],
+    'lock_library': ['base', 'library'], 'support_config': ['base'],
 }
 
 
