@@ -135,7 +135,100 @@ def load() -> dict:
     cfg.setdefault('families', {})
     cfg.setdefault('bases', {})
     cfg.setdefault('dump_paths', [])
+    cfg.setdefault('checkers', [])
+    cfg.setdefault('integrations', [])
+    # первичное наполнение — наши сервисы и чекеры (только если пусто; юзер правит в настройках)
+    if not cfg['checkers']:
+        cfg['checkers'] = _default_checkers()
+    if not cfg['integrations']:
+        cfg['integrations'] = _default_integrations()
     return cfg
+
+
+# ---------------- чекеры форм перед заливкой (по платформам) ----------------
+# Формат записи: {id, name, platform, command, mode, enabled, descr}
+#   platform: '8.3' | '8.5' | 'mobile' | 'any' — для какой платформы базы прогонять
+#     (мобильное приложение ЭПД_МА — 'mobile'; десктоп 8.3/8.5 — своя запись на платформу).
+#   command: команда с подстановками {file} {dir} {base} (guid базы — для --base дампа).
+#   mode: 'block' — ошибки блокируют заливку; 'warn' — только предупреждение.
+CHECKER_PLATFORMS = ('8.3', '8.5', 'mobile', 'any')
+
+
+def _default_checkers() -> list:
+    """Заводские чекеры: form-validate (десктоп-формы) + канон МП-форм (мобильная).
+
+    Пути/команды юзер прописывает сам в «Настройках программы» — здесь только каркас
+    с подробным описанием, КОГДА какой чекер применять.
+    """
+    return [
+        {'id': 'chk-form-validate-83', 'name': 'form-validate (form-validate.ps1)', 'platform': '8.3',
+         'command': 'powershell -NoProfile -ExecutionPolicy Bypass -File "<путь к form-validate.ps1>" {file}',
+         'mode': 'block', 'enabled': False,
+         'descr': 'Валидатор управляемых форм 8.3 (внешний валидатор form-validate.ps1): '
+                  'дубли id элементов, ссылки на несуществующие обработчики, мёртвый код формы. '
+                  'Прогонять ПЕРЕД каждой заливкой Form.xml в базу 8.3 — иначе реальные ошибки '
+                  '(напр. дубли id) вылазят уже в базе и тест-клиент уходит в busy-loop на открытии '
+                  'формы. Ошибки валидатора блокируют заливку.'},
+        {'id': 'chk-form-validate-85', 'name': 'form-validate (form-validate.ps1)', 'platform': '8.5',
+         'command': 'powershell -NoProfile -ExecutionPolicy Bypass -File "<путь к form-validate.ps1>" {file}',
+         'mode': 'block', 'enabled': False,
+         'descr': 'Тот же валидатор для форм платформы 8.5 (совместим по формату Form.xml). '
+                  'Прогонять перед заливкой форм в базы на 8.5.'},
+        {'id': 'chk-form-canon-mobile', 'name': 'form_canon_check (МП-формы)', 'platform': 'mobile',
+         'command': '<путь к python.exe> "<путь к form_canon_check.py>" '
+                    '--batch {batchfile} --root {root} --base "{dump}"',
+         'dump': '', 'mode': 'warn', 'enabled': False,
+         'descr': 'Канон мобильных МП-форм ЭПД_МА (epd-ma-wt-devwiki/tools/form_canon_check.py): '
+                  'структура мобильной формы, дубли id (Attribute↔Command и др.). {batchfile}/{root} '
+                  'подставляет лончер (список заливаемых Form.xml); --base — корень XML-дампа базы '
+                  '(поле «путь к дампу» в настройках): вендорские дубли гасятся, ошибкой считается '
+                  'только дубль с нашим изменённым элементом. Канон-расхождения — предупреждение '
+                  '(mode=warn, не блокируют заливку); реальные ошибки — блокируют.'},
+    ]
+
+
+# ---------------- MCP-интеграции 1С-инструментов ----------------
+# Формат записи: {id, name, url, timeout, enabled, descr}
+# url/timeout задаёт пользователь в настройках; в описаниях — только «когда использовать».
+def _default_integrations() -> list:
+    """Заводские MCP-сервисы этого хоста (url юзер может поменять в настройках)."""
+    return [
+        {'id': 'mcp-rlm-bsl', 'name': 'rlm-bsl', 'url': 'http://127.0.0.1:9000/mcp',
+         'timeout': 60, 'enabled': True,
+         'descr': 'Поиск по BSL-коду больших конфигураций 1С. Использовать, когда для правки '
+                  'нужен контекст: кто вызывает процедуру, где используется объект, какие места '
+                  'затронет изменение. Быстрее и точнее грепа по выгрузке, понимает русские '
+                  'имена и структуру модулей.'},
+        {'id': 'mcp-onec-buddy', 'name': 'onec-buddy (1С:Напарник)', 'url': 'http://127.0.0.1:6002/mcp',
+         'timeout': 120, 'enabled': True,
+         'descr': '1С:Напарник — вопросы по платформе 1С, встроенная справка, статьи ИТС, '
+                  'проверка и генерация BSL-кода. Использовать, когда своих знаний/кода мало: '
+                  'семантика методов платформы, типовые паттерны БСП, поведение конфигуратора, '
+                  'доступность методов по версиям платформы.'},
+        {'id': 'mcp-edt', 'name': 'edt-mcp', 'url': 'http://127.0.0.1:8765/mcp',
+         'timeout': 120, 'enabled': True,
+         'descr': 'Работа с проектами 1C:EDT: импорт/экспорт проектов, анализ структуры, '
+                  'сравнение версий. Использовать, когда правки идут через EDT-проект, '
+                  'а не через XML-выгрузку конфигуратора — синхронизация EDT-исходников '
+                  'и выгрузки в базу.'},
+    ]
+
+
+def checkers_list(cfg: dict | None = None, platform: str = '') -> list:
+    """Чекеры (только enabled, опционально — отобранные по платформе: точная + 'any')."""
+    cfg = cfg or load()
+    out = [c for c in (cfg.get('checkers') or []) if c.get('enabled')]
+    if platform:
+        p = str(platform).strip().lower()
+        out = [c for c in out if str(c.get('platform', 'any')).strip().lower() in (p, 'any')]
+    return out
+
+
+def integrations_list(cfg: dict | None = None) -> list:
+    """MCP-интеграции 1С-инструментов (только enabled, с url)."""
+    cfg = cfg or load()
+    return [i for i in (cfg.get('integrations') or [])
+            if i.get('enabled') and (i.get('url') or '').strip()]
 
 
 DUMP_PATHS_MAX = 3

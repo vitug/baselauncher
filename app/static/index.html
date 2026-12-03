@@ -507,6 +507,17 @@ label .hint{font-weight:400;opacity:.55;font-size:11px;margin-left:6px}
   <label>Локальная папка для готовых платформ</label>
   <input type="text" id="pg-splocal" placeholder="D:\storage1C\platforms">
   <div class="hint" style="margin-top:2px">Готовая платформа со шары копируется в эту папку и появляется в общем списке платформ (фоном, права администратора не нужны).</div>
+
+  <h3 style="margin:14px 0 4px">Чекеры форм перед заливкой</h3>
+  <div class="hint" style="margin-bottom:6px">Прогоняются автоматически перед run_batch/заливкой форм. <b>Платформа</b>: 8.3 / 8.5 / mobile (мобильное приложение) / any — чекер применяется к базам этой платформы. <b>Режим</b>: «блокировать» — ошибки не пускают заливку, «предупреждать» — только показать. В команде подставляются <code>{file}</code> (Form.xml), <code>{batchfile}</code>/<code>{root}</code> (список заливаемых форм и корень), <code>{dump}</code> (поле «путь к дампу»).</div>
+  <div id="pg-checkers"></div>
+  <button type="button" class="pg-add" onclick="pgAddChecker()">+ добавить чекер</button>
+
+  <h3 style="margin:14px 0 4px">MCP-инструменты 1С</h3>
+  <div class="hint" style="margin-bottom:6px">Сервисы, которыми пользуются сессии агента через BaseLauncher. Адрес задаётся здесь; в описаниях инструментов наружу идут только условия «когда использовать», без URL.</div>
+  <div id="pg-integrations"></div>
+  <button type="button" class="pg-add" onclick="pgAddIntegration()">+ добавить сервис</button>
+
   <div class="btns">
     <button class="save" onclick="saveProgSettings()">Сохранить</button>
     <button onclick="closeProgSettings()">Отмена</button>
@@ -1843,12 +1854,69 @@ function openAppMenu(el){
 async function openProgSettings(){
   let s={};try{s=await (await fetch('/api/settings')).json()}catch(e){toast('не удалось прочитать настройки');return}
   $('pg-share').value=s.share_root||''; $('pg-spshare').value=s.special_share||''; $('pg-splocal').value=s.special_dir||'';
+  pgRenderCheckers(s.checkers||[]); pgRenderIntegrations(s.integrations||[]);
   $('pgovl').classList.add('on'); $('pg-share').focus();
 }
 function closeProgSettings(){ $('pgovl').classList.remove('on') }
+/* чекеры форм: [{id,name,platform,command,dump,mode,enabled,descr}] */
+let PG_CHECKERS=[];
+function pgRenderCheckers(list){
+  PG_CHECKERS=JSON.parse(JSON.stringify(list));
+  const box=$('pg-checkers'); box.innerHTML='';
+  PG_CHECKERS.forEach((c,i)=>{
+    const d=document.createElement('div'); d.className='pg-item'; d.style.cssText='border:1px solid var(--bd,#8884);border-radius:6px;padding:8px;margin-bottom:8px';
+    d.innerHTML=`
+      <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+        <input type="text" value="${esc(c.name||'')}" placeholder="имя чекера" style="flex:1 1 140px" data-k="name">
+        <select data-k="platform" style="width:86px">
+          ${['8.3','8.5','mobile','any'].map(p=>`<option value="${p}" ${c.platform===p?'selected':''}>${p==='any'?'любая':p}</option>`).join('')}
+        </select>
+        <select data-k="mode" style="width:130px">
+          <option value="block" ${c.mode==='block'?'selected':''}>блокировать</option>
+          <option value="warn" ${c.mode!=='block'?'selected':''}>предупреждать</option>
+        </select>
+        <label style="display:flex;gap:4px;align-items:center;font-size:12px">
+          <input type="checkbox" ${c.enabled?'checked':''} style="width:auto" data-k="enabled">вкл
+        </label>
+        <button type="button" onclick="PG_CHECKERS.splice(${i},1);pgRenderCheckers(PG_CHECKERS)" title="удалить">✕</button>
+      </div>
+      <input type="text" value="${esc(c.command||'')}" placeholder="команда: powershell … {file} / {batchfile} {root} {dump}" style="width:100%;margin-top:4px" data-k="command">
+      <input type="text" value="${esc(c.dump||'')}" placeholder="путь к XML-дампу базы (для {dump}, моб. канон-чек)" style="width:100%;margin-top:4px" data-k="dump">
+      <textarea data-k="descr" rows="3" placeholder="подробное описание: что проверяет и КОГДА применять — видят сессии агента при выборе чекера" style="width:100%;margin-top:4px;resize:vertical">${esc(c.descr||'')}</textarea>`;
+    d.querySelectorAll('[data-k]').forEach(el=>{ el.oninput=()=>{ c[el.dataset.k]=el.type==='checkbox'?el.checked:el.value } });
+    d.querySelectorAll('select[data-k],input[type=checkbox][data-k]').forEach(el=>{ el.onchange=el.oninput });
+    box.appendChild(d);
+  });
+}
+function pgAddChecker(){ pgRenderCheckers([...PG_CHECKERS,{id:'',name:'новый чекер',platform:'any',command:'',dump:'',mode:'warn',enabled:false,descr:''}]) }
+/* MCP-интеграции: [{id,name,url,timeout,enabled,descr}] */
+let PG_INTEGRATIONS=[];
+function pgRenderIntegrations(list){
+  PG_INTEGRATIONS=JSON.parse(JSON.stringify(list));
+  const box=$('pg-integrations'); box.innerHTML='';
+  PG_INTEGRATIONS.forEach((t,i)=>{
+    const d=document.createElement('div'); d.className='pg-item'; d.style.cssText='border:1px solid var(--bd,#8884);border-radius:6px;padding:8px;margin-bottom:8px';
+    d.innerHTML=`
+      <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+        <input type="text" value="${esc(t.name||'')}" placeholder="имя сервиса" style="flex:1 1 140px" data-k="name">
+        <input type="number" value="${t.timeout||60}" min="5" max="600" style="width:70px" title="таймаут, с" data-k="timeout">
+        <label style="display:flex;gap:4px;align-items:center;font-size:12px">
+          <input type="checkbox" ${t.enabled?'checked':''} style="width:auto" data-k="enabled">вкл
+        </label>
+        <button type="button" onclick="PG_INTEGRATIONS.splice(${i},1);pgRenderIntegrations(PG_INTEGRATIONS)" title="удалить">✕</button>
+      </div>
+      <input type="text" value="${esc(t.url||'')}" placeholder="http://127.0.0.1:PORT/mcp" style="width:100%;margin-top:4px" data-k="url">
+      <textarea data-k="descr" rows="3" placeholder="подробное описание: КОГДА использовать этот сервис (наружу идёт без URL)" style="width:100%;margin-top:4px;resize:vertical">${esc(t.descr||'')}</textarea>`;
+    d.querySelectorAll('[data-k]').forEach(el=>{ el.oninput=()=>{ t[el.dataset.k]=el.type==='checkbox'?el.checked:(el.type==='number'?+el.value:el.value) } });
+    d.querySelectorAll('select[data-k],input[type=checkbox][data-k]').forEach(el=>{ el.onchange=el.oninput });
+    box.appendChild(d);
+  });
+}
+function pgAddIntegration(){ pgRenderIntegrations([...PG_INTEGRATIONS,{id:'',name:'новый сервис',url:'',timeout:60,enabled:false,descr:''}]) }
 async function saveProgSettings(){
   const body={share_root:$('pg-share').value.trim(),special_share:$('pg-spshare').value.trim(),
-    special_dir:$('pg-splocal').value.trim()};
+    special_dir:$('pg-splocal').value.trim(),
+    checkers:PG_CHECKERS, integrations:PG_INTEGRATIONS};
   const r=await fetch('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify(body)});
   const j=await r.json();

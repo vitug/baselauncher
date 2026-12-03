@@ -485,6 +485,97 @@ def t_git_baseline(a: dict) -> dict:
                   'head': head, 'message': msg})
 
 
+def _base_platform_tag(b: dict) -> str:
+    """Платформа базы для чекеров: '8.3' / '8.5' / 'mobile' / 'any'.
+
+    Версия из b['platform'] (напр. 8.3.24.1368 → '8.3'); мобильные базы помечаются
+    флагом mobile в our-настройках базы (или версией с 'mobile' в строке).
+    """
+    our = b.get('our') or {}
+    if our.get('mobile'):
+        return 'mobile'
+    ver = str(b.get('platform') or '') + str(our.get('platform') or '')
+    if 'mobile' in ver.lower():
+        return 'mobile'
+    if ver.startswith('8.5'):
+        return '8.5'
+    if ver.startswith('8.3'):
+        return '8.3'
+    return 'any'
+
+
+def _run_form_checkers(b: dict, root: Path, files: list, list_file: str, skip=None) -> tuple:
+    """Чекеры форм из настроек программы, отобранные по платформе базы.
+
+    files — rel-пути заливаемых файлов; прогоняются только Form.xml. Подстановки в команде:
+      {file} — конкретный Form.xml (чекер запускается на каждый файл отдельно);
+      {batchfile} {root} {dump} — пакетный запуск: список заливаемых форм, корень исходников,
+      путь к XML-дампу базы (поле dump у чекера).
+    Возвращает (ok, отчёт): ok=False — только для mode=block с ошибками (exit != 0).
+    """
+    import subprocess
+    import shlex
+    from core import config
+    if skip:
+        return True, ''
+    forms = [f for f in files if str(f).endswith('Form.xml')]
+    if not forms:
+        return True, ''
+    chks = config.checkers_list(platform=_base_platform_tag(b))
+    if not chks:
+        return True, ''
+    # пакетный файл для {batchfile}: abs-пути заливаемых Form.xml, по одному в строке
+    batch_file = ''
+    try:
+        batch_file = str(root / '.checker_batch.txt')
+        Path(batch_file).write_text('\n'.join(str((root / f).resolve()) for f in forms) + '\n',
+                                     encoding='utf-8')
+    except OSError:
+        batch_file = ''
+    ok, parts = True, []
+    for c in chks:
+        tmpl = (c.get('command') or '').strip()
+        if not tmpl or '<путь' in tmpl:
+            parts.append(f"[{c.get('name')}] команда не прописана (настройки программы)")
+            continue
+        try:
+            if '{file}' in tmpl:
+                # пофайловый чекер: один запуск на каждый Form.xml
+                outs = []
+                for f in forms:
+                    cmd = tmpl.replace('{file}', '"%s"' % (root / f))
+                    p = subprocess.run(cmd, shell=True, capture_output=True, text=True,
+                                       timeout=180, cwd=str(root))
+                    if p.returncode != 0:
+                        tail = (p.stdout or '')[-1500:] + (p.stderr or '')[-800:]
+                        outs.append('%s → exit %s%s' % (f, p.returncode,
+                                                        (':\n' + tail) if tail.strip() else ''))
+                if outs:
+                    parts.append('[%s] ОШИБКИ:\n%s' % (c.get('name'), '\n'.join(outs)))
+                    if c.get('mode') == 'block':
+                        ok = False
+            else:
+                cmd = (tmpl.replace('{batchfile}', '"%s"' % batch_file)
+                           .replace('{root}', '"%s"' % root)
+                           .replace('{dump}', '"%s"' % (c.get('dump') or '')))
+                p = subprocess.run(cmd, shell=True, capture_output=True, text=True,
+                                   timeout=300, cwd=str(root))
+                out = (p.stdout or '') + (p.stderr or '')
+                if p.returncode != 0:
+                    parts.append('[%s] exit %s:\n%s' % (c.get('name'), p.returncode, out[-2500:]))
+                    if c.get('mode') == 'block':
+                        ok = False
+                elif out.strip():
+                    parts.append('[%s] предупреждение:\n%s' % (c.get('name'), out[-1500:]))
+        except subprocess.TimeoutExpired:
+            parts.append('[%s] таймаут' % c.get('name'))
+            if c.get('mode') == 'block':
+                ok = False
+        except OSError as e:
+            parts.append('[%s] не запустился: %s' % (c.get('name'), e))
+    return ok, '\n'.join(parts)
+
+
 def t_run_batch(a: dict) -> dict:
     """Пакетная команда Конфигуратора: запустить, дождаться выхода, вернуть код и /Out.
 
@@ -582,6 +673,15 @@ def t_run_batch(a: dict) -> dict:
             Path(list_file).write_text('\n'.join(exp) + '\n', encoding='utf-8-sig')
         except OSError as e:
             return _err('не удалось записать список файлов: %s' % e)
+        # --- чекеры форм из настроек программы (по платформе базы): 8.3 / 8.5 / mobile ---
+        ok_ch, rep = _run_form_checkers(b, fsrc, exp, list_file, a.get('skip_checkers'))
+        if not ok_ch:
+            return _err('СТОП: чекеры форм нашли ошибки (mode=block). %s '
+                        '(skip_checkers=true, чтобы проигнорировать)' % rep)
+        if rep:
+            keys_extra_note = rep   # предупреждения — в отчёт инструмента
+        else:
+            keys_extra_note = ''
         keys += [f'-listFile "{list_file}"', '-partial', '-updateConfigDumpInfo']
         if not any(k.lower().startswith('-format') for k in keys):
             keys.append('-Format')
@@ -599,6 +699,7 @@ def t_run_batch(a: dict) -> dict:
                             'или передайте allow_extra_files=true' % (fsrc, extras[:20]))
     else:
         loaded_src, loaded_files, skipped_support, list_file = None, [], 0, ''
+        keys_extra_note = ''
     out_path = (a.get('out') or '').strip()
     if not out_path:
         # папка дампа базы (v0.38.4): туда по умолчанию пишем /Out, чтобы сообщения 1С не терялись
@@ -648,6 +749,7 @@ def t_run_batch(a: dict) -> dict:
     return _text({'ok': code == 0 and not timed_out, 'exit': code, 'timed_out': timed_out,
                   'seconds': int(time.time() - t0), 'base': b['name'], 'mode': mode,
                   'out_file': out_path, 'log': log_txt, 'cmd': _mask(cmd),
+                  'checker_warnings': keys_extra_note or None,
                   **({'files_loaded': len(loaded_files), 'skipped_support': skipped_support,
                       'list_file': list_file} if loaded_files else {})})
 
@@ -1218,7 +1320,12 @@ TOOLS = [
      '-objects к последнему ключу: extra_keys=["/ConfigurationRepositoryLock"] — захват, '
      '["/ConfigurationRepositoryUnLock","-force"] — освобождение; objects_file — готовый XML. '
      'Если база открыта в Конфигураторе, вернёт already_running (allow_running=true '
-     '— запускать всё равно). timeout — секунды, по умолчанию 1800.',
+     '— запускать всё равно). timeout — секунды, по умолчанию 1800. '
+     'Перед частичной загрузкой files с Form.xml автоматически прогоняются ЧЕКЕРЫ ФОРМ '
+     'из настроек программы, отобранные по платформе базы (8.3 / 8.5 / mobile): '
+     'form-validate (дубли id, битые обработчики) и канон МП-форм form_canon_check '
+     '(мобильное приложение). mode=block у чекера блокирует заливку при ошибках, '
+     'mode=warn — предупреждение в checker_warnings. skip_checkers=true — пропустить.',
      {'base': {'type': 'string'},
       'extra_keys': {'type': 'array', 'items': {'type': 'string'}},
       'objects': {'type': 'array', 'items': {'type': 'string'},
@@ -1230,9 +1337,10 @@ TOOLS = [
                                'load_list.txt и дописывает платформенные ключи -listFile/-partial/'
                                '-updateConfigInfo/-Format Hierarchical (синтаксис проверен на 8.5.1, '
                                'база под хранилищем); служебные файлы поддержки (ConfigDumpInfo.xml, '
-                               'ParentConfigurations.bin) исключаются. Успешная загрузка пишется в '
-                               'журнал базы (changes.json: файлы+sha256). Требует extra_keys '
-                               '["/LoadConfigFromFiles<каталог>"]'},
+                               'ParentConfigurations.bin) исключаются. Form.xml перед загрузкой '
+                               'прогоняются через чекеры форм (настройки программы). Успешная '
+                               'загрузка пишется в журнал базы (changes.json: файлы+sha256). '
+                               'Требует extra_keys ["/LoadConfigFromFiles<каталог>"]'},
       'root': {'type': 'string', 'description': 'каталог XML-исходников для files/dump_changes '
                                                 '(по умолчанию dump_dir/git_dir базы)'},
       'out': {'type': 'string', 'description': 'путь для /Out (текст вернётся в log)'},
@@ -1240,6 +1348,7 @@ TOOLS = [
       'allow_running': {'type': 'boolean'},
       'disable_dialogs': {'type': 'boolean', 'description': 'по умолчанию true'},
       'allow_extra_files': {'type': 'boolean', 'description': 'разрешить загрузку, даже если в git-рабочей копии выгрузки есть изменения вне списка files (по умолчанию — стоп)'},
+      'skip_checkers': {'type': 'boolean', 'description': 'не прогонять чекеры форм перед загрузкой (по умолчанию false)'},
       'user': {'type': 'string'}, 'pwd': {'type': 'string'},
       'platform': {'type': 'string'}}, t_run_batch),
     ('update_base', 'Обновление базы на поддержке типовым файлом поставщика: бэкап файловой '

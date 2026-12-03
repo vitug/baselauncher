@@ -1514,12 +1514,14 @@ async def platform_install(req: Request):
 
 @app.get('/api/settings')
 def settings_get():
-    """Глобальные настройки программы (папки источников платформ и пр.)."""
+    """Глобальные настройки программы (папки источников платформ, чекеры, MCP-интеграции)."""
     cfg = config.load() or {}
     sp_share, sp_local = platforms_share._special()
     return {'share_root': cfg.get('share_root') or platforms_share._share_root(),
             'special_share': sp_share,
-            'special_dir': sp_local or str(platforms_share._special_local_default())}
+            'special_dir': sp_local or str(platforms_share._special_local_default()),
+            'checkers': cfg.get('checkers') or [],
+            'integrations': cfg.get('integrations') or []}
 
 
 @app.post('/api/settings')
@@ -1535,6 +1537,37 @@ async def settings_save(req: Request):
                 cfg[f] = v
             else:
                 cfg.pop(f, None)
+    # чекеры форм: [{id, name, platform, command, dump, mode, enabled, descr}]
+    if isinstance(body.get('checkers'), list):
+        keep = []
+        for c in body['checkers']:
+            if not isinstance(c, dict) or not (c.get('name') or '').strip():
+                continue
+            c['platform'] = c.get('platform') if c.get('platform') in config.CHECKER_PLATFORMS else 'any'
+            c['mode'] = 'block' if c.get('mode') == 'block' else 'warn'
+            c['enabled'] = bool(c.get('enabled'))
+            c.setdefault('id', '')
+            c.setdefault('command', '')
+            c.setdefault('dump', '')
+            c.setdefault('descr', '')
+            keep.append(c)
+        cfg['checkers'] = keep
+    # MCP-интеграции 1С-инструментов: [{id, name, url, timeout, enabled, descr}]
+    if isinstance(body.get('integrations'), list):
+        keep = []
+        for i in body['integrations']:
+            if not isinstance(i, dict) or not (i.get('name') or '').strip():
+                continue
+            try:
+                i['timeout'] = max(5, min(int(i.get('timeout') or 60), 600))
+            except (TypeError, ValueError):
+                i['timeout'] = 60
+            i['enabled'] = bool(i.get('enabled'))
+            i.setdefault('id', '')
+            i.setdefault('url', '')
+            i.setdefault('descr', '')
+            keep.append(i)
+        cfg['integrations'] = keep
     config.save(cfg)
     return {'ok': True}
 
