@@ -1630,6 +1630,94 @@ def t_support_config(a: dict) -> dict:
                   'load': load_res})
 
 
+# ── Фоновые задачи (async: true у любого инструмента) ──────────────────
+_JOBS: dict = {}
+_JOB_SEQ = 0
+_JOB_LOCK = threading.Lock()
+
+
+def _job_watch(tool: str, a: dict) -> list:
+    """Файлы, хвост которых job_status показывает во время выполнения."""
+    try:
+        st = _state()
+        b = _resolve(st, str(a.get('base') or ''))
+        out = [str(_base_dump_dir(b, a))]
+        if tool == 'run_batch':
+            out.append(str(_base_dump_dir(b, a) / 'run_batch_out.txt'))
+        if a.get('out'):
+            out.append(a['out'])
+        if tool == 'lock_library':
+            tk = _toolkit_cfg(a)
+            if tk.get('dir'):
+                out.append(str(Path(tk['dir']) / '1c_logs'))
+        return out
+    except Exception:                                         # noqa: BLE001
+        return []
+
+
+def _job_run(jid: str, name: str, args: dict):
+    j = _JOBS[jid]
+    try:
+        j['result'] = call_tool(name, {**args, 'async': None})
+        j['state'] = 'done' if not j['result'].get('isError') else 'error'
+    except Exception as e:                                    # noqa: BLE001
+        j['result'] = _err(f'{type(e).__name__}: {e}')
+        j['state'] = 'error'
+    finally:
+        j['finished'] = time.time()
+
+
+def _job_submit(name: str, args: dict) -> dict:
+    global _JOB_SEQ
+    with _JOB_LOCK:
+        _JOB_SEQ += 1
+        jid = f'job{_JOB_SEQ:04d}'
+    _JOBS[jid] = {'id': jid, 'tool': name, 'base': args.get('base'), 'state': 'running',
+                  'started': time.time(), 'result': None,
+                  'watch': _job_watch(name, args), 'args': {k: v for k, v in args.items()
+                                                            if k != 'db_password'}}
+    threading.Thread(target=_job_run, args=(jid, name, args), daemon=True).start()
+    return _text({'ok': True, 'job_id': jid, 'tool': name, 'state': 'running',
+                  'hint': "поллинг: job_status(job_id) — статус, хвост лога 1С и вывод; "
+                          'по завершении result целиком'})
+
+
+def t_job_status(a: dict) -> dict:
+    """Статус фоновой задачи: state/elapsed, во время выполнения — хвост логов
+    (out-файл 1cv8, 1c_logs тулкита), после завершения — полный результат."""
+    jid = str(a.get('job_id') or '')
+    j = _JOBS.get(jid)
+    if not j:
+        return _err(f'задачи {jid!r} нет (job_list — список; живут до рестарта сервера)')
+    run = j['state'] == 'running'
+    out = {'ok': True, 'job_id': jid, 'tool': j['tool'], 'state': j['state'],
+           'elapsed_sec': round((j.get('finished') or time.time()) - j['started'])}
+    if run:
+        out['logs'] = []
+        for w in j.get('watch') or []:
+            p = Path(w)
+            if p.is_file():
+                out['logs'].append({'file': str(p), 'tail': _slice_log(p, 2500)})
+            elif p.is_dir():
+                newest = max(p.glob('*.log'), key=lambda f: f.stat().st_mtime, default=None) \
+                    if p.exists() else None
+                if newest:
+                    out['logs'].append({'file': str(newest), 'tail': _slice_log(newest, 2500)})
+    else:
+        out['result'] = j['result']
+    return _text(out)
+
+
+def t_job_list(a: dict) -> dict:
+    """Список фоновых задач (id, инструмент, состояние, длительность)."""
+    out = [{'id': j['id'], 'tool': j['tool'], 'base': j.get('base'), 'state': j['state'],
+            'elapsed_sec': round((j.get('finished') or time.time()) - j['started'])}
+           for j in _JOBS.values()]
+    out.sort(key=lambda x: x['id'], reverse=True)
+    return _text({'ok': True, 'count': len(out), 'jobs': out[:50]})
+
+
+
 TOOLS = [
     ('launcher_status', 'Состояние BaseLauncher: версия, путь конфига, сколько баз/папок/платформ, '
      'число открытых сеансов, платформы по умолчанию.', {}, t_status),
@@ -1874,6 +1962,14 @@ TOOLS = [
                   'description': 'свой JSON для apply (по умолчанию <dump>/ParentConfigurations.json)'},
       'toolkit_dir': {'type': 'string'}, 'python': {'type': 'string'},
       'library_map': {'type': 'string'}, 'timeout': {'type': 'number'}}, t_support_config),
+    ('job_status', 'Статус фоновой задачи (async: true у любого инструмента — ответ сразу с '
+     'job_id, дальше поллинг этим инструментом). Во время выполнения: state=running, '
+     'elapsed и хвост живых логов (out-файл 1cv8 run_batch_out.txt, 1c_logs тулкита). '
+     'После: state=done/error и полный результат инструмента (вывод консоли, exit code, '
+     'захваченные объекты). Задачи живут до рестарта сервера.',
+     {'job_id': {'type': 'string'}}, t_job_status),
+    ('job_list', 'Список фоновых задач: id, инструмент, база, состояние, длительность.',
+     {}, t_job_list),
 ]
 
 TOOL_MAP = {name: (desc, schema, fn) for name, desc, schema, fn in TOOLS}
@@ -1904,6 +2000,8 @@ def call_tool(name: str, args: dict) -> dict:
         res = _err(f'неизвестный инструмент: {name}')
         res['meta'] = {'tool': name, 'ms': 0}
         return res
+    if args.get('async') and name not in ('job_status', 'job_list'):
+        return _job_submit(name, args)
     _, _, fn = item
     t0 = time.time()
     try:
