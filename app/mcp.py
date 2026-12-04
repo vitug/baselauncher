@@ -1363,6 +1363,70 @@ def _uuid_map(dump: Path) -> dict:
     return out
 
 
+_EDT_KIND_RU = {'Catalog': 'Справочник', 'Document': 'Документ', 'Journal': 'ЖурналДокументов',
+                'Enum': 'Перечисление', 'Report': 'Отчет', 'DataProcessor': 'Обработка',
+                'InformationRegister': 'РегистрСведений', 'AccumulationRegister': 'РегистрНакопления',
+                'AccountingRegister': 'РегистрБухгалтерии', 'CalculationRegister': 'РегистрРасчета',
+                'ChartOfCharacteristicTypes': 'ПланВидовХарактеристик',
+                'ChartOfAccounts': 'ПланСчетов', 'ChartOfCalculationTypes': 'ПланВидовРасчета',
+                'BusinessProcess': 'БизнесПроцесс', 'Task': 'Задача', 'ExchangePlan': 'ПланОбмена',
+                'Sequence': 'Последовательность', 'Constant': 'Константа',
+                'CommonModule': 'ОбщийМодуль', 'CommonForm': 'ОбщаяФорма',
+                'CommonCommand': 'ОбщаяКоманда', 'CommonPicture': 'ОбщаяКартинка',
+                'CommonTemplate': 'ОбщийМакет', 'Role': 'Роль', 'ScheduledJob': 'РегламентноеЗадание',
+                'SettingsStorage': 'ХранилищеНастроек', 'FunctionalOption': 'ФункциональнаяОпция',
+                'DefinedType': 'ОпределяемыйТип', 'EventSubscription': 'ПодпискаНаСобытие',
+                'SessionParameter': 'ПараметрСеанса', 'WebService': 'WebСервис',
+                'HTTPService': 'HTTPСервис', 'WSReference': 'СсылкаWS',
+                'Subsystem': 'Подсистема'}
+
+
+def _edt_read_mdo(mdo: Path):
+    """(name, synonym, content[], subsystems[]) из EDT .mdo подсистемы."""
+    from xml.etree import ElementTree as ET
+    try:
+        root = ET.parse(mdo).getroot()
+    except ET.ParseError:
+        return None
+    tag = lambda el: el.tag.split('}')[-1]                 # noqa: E731
+    name, syn, content, subs = '', '', [], []
+    for el in root:
+        t = tag(el)
+        if t == 'name' and (el.text or '').strip():
+            name = el.text.strip()
+        elif t == 'synonym':
+            v = el.find('value') if not isinstance(el, str) else None
+            if v is not None and (v.text or '').strip():
+                syn = v.text.strip()
+        elif t == 'content' and (el.text or '').strip():
+            content.append(el.text.strip())
+        elif t == 'subsystems' and (el.text or '').strip():
+            subs.append(el.text.strip())
+    return name or mdo.stem, syn, content, subs
+
+
+def _edt_collect(subs_root: Path, name: str, seen: set | None = None) -> list:
+    """Рекурсивный сбор объектов EDT-подсистемы (content всех уровней)."""
+    seen = seen if seen is not None else set()
+    if name in seen:
+        return []
+    seen.add(name)
+    mdo = subs_root / name / f'{name}.mdo'
+    if not mdo.is_file():
+        mdo = subs_root / f'{name}.mdo'
+    if not mdo.is_file():
+        return [f'Subsystem.{name}']
+    r = _edt_read_mdo(mdo)
+    if not r:
+        return []
+    _, _, content, subs = r
+    out = [f'Subsystem.{name}'] + content
+    child_root = mdo.parent / 'Subsystems'
+    for ch in subs:
+        out += _edt_collect(child_root if child_root.is_dir() else subs_root, ch, seen)
+    return out
+
+
 def t_list_subsystems(a: dict) -> dict:
     """Подсистемы из XML-выгрузки базы + объекты в них.
 
@@ -1373,11 +1437,46 @@ def t_list_subsystems(a: dict) -> dict:
     """
     import importlib.util
     st = _state()
-    b = _resolve(st, str(a.get('base') or ''))
+    if a.get('dump_dir') and not a.get('base'):
+        b = {'name': '(репозиторий без базы)', 'guid': ''}
+    else:
+        b = _resolve(st, str(a.get('base') or ''))
     dump = _base_dump_dir(b, a)
     subs = dump / 'Subsystems'
     if not subs.is_dir():
         return _err(f'в выгрузке нет папки Subsystems: {subs} (выгрузка оборвана?)')
+    want = (a.get('subsystem') or '').strip()
+    # ── EDT-репозиторий (.mdo): dump_dir может указывать на src EDT-проекта ──
+    if list(subs.glob('*.mdo')) or list(subs.glob('*/*.mdo')):
+        translate = a.get('translate', False)
+        def _tr(o: str) -> str:
+            if not translate or '.' not in o:
+                return o
+            k, n = o.split('.', 1)
+            return f'{_EDT_KIND_RU.get(k, k)}.{n}'
+        if want:
+            r = _edt_read_mdo(subs / want / f'{want}.mdo') \
+                or _edt_read_mdo(subs / f'{want}.mdo')
+            if not r:
+                return _err(f'подсистемы {want!r} нет в {subs}')
+            name, syn, objs, children = r
+            if a.get('include_subsystems', True):
+                objs = _edt_collect(subs, want)
+            return _text({'ok': True, 'base': b['name'], 'subsystem': name, 'synonym': syn,
+                          'format': 'edt', 'objects': sorted({_tr(o) for o in objs}),
+                          'count': len(set(objs)), 'child_subsystems': children,
+                          'dump': str(dump)})
+        out = []
+        for m in sorted(subs.glob('*/*.mdo')) or sorted(subs.glob('*.mdo')):
+            r = _edt_read_mdo(m)
+            if not r:
+                continue
+            name, syn, objs, children = r
+            out.append({'name': name, 'synonym': syn, 'objects': len(objs),
+                        'child_subsystems': len(children)})
+        out.sort(key=lambda x: -x['objects'])
+        return _text({'ok': True, 'base': b['name'], 'format': 'edt', 'count': len(out),
+                      'subsystems': out[:400], 'dump': str(dump)})
     tk = _toolkit_cfg(a)
     tdir = tk.get('dir')
     if not tdir or not (Path(tdir) / 'config_common.py').is_file():
@@ -1921,10 +2020,14 @@ TOOLS = [
      {'limit': {'type': 'integer', 'description': 'по умолчанию 15'}}, t_recent),
     ('open_web', 'Открыть веб-базу (ws=) в браузере по умолчанию.',
      {'base': {'type': 'string'}}, t_open_web),
-    ('list_subsystems', 'Подсистемы из XML-выгрузки базы и объекты в них. Без subsystem — все '
-     'подсистемы (имя, синоним, число объектов и вложенных); с subsystem — список объектов '
-     '(Catalog.X, ОбщийМодуль.X…) с рекурсивным обходом вложенных подсистем. Источник — '
-     'каталог Subsystems из дампа базы (dump_dir базы или аргумент).',
+    ('list_subsystems', 'Подсистемы конфигурации и объекты в них. Два формата-источника: '
+     'XML-выгрузка базы (dump_dir базы или аргумент) и **EDT-репозиторий** — dump_dir '
+     'указывает на src EDT-проекта (Subsystems/*.mdo), base тогда можно не задавать. '
+     'Без subsystem — все подсистемы (имя, синоним, счётчики объектов/дочерних); '
+     'с subsystem — список объектов (EDT: DataProcessor.X; translate=true → Обработка.X) '
+     'с рекурсивным обходом вложенных подсистем. Для XML-выгрузок 8.5 uuid объектов '
+     'резолвится по дампу и ConfigDumpInfo.xml (неразрешённые — объекты поставщиков, '
+     'поле uuid_unresolved).',
      {'base': {'type': 'string'}, 'subsystem': {'type': 'string',
                   'description': 'имя подсистемы — тогда вернуть её объекты'},
       'dump_dir': {'type': 'string', 'description': 'каталог XML-выгрузки (по умолчанию — у базы)'},
