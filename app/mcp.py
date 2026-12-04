@@ -1427,6 +1427,44 @@ def _edt_collect(subs_root: Path, name: str, seen: set | None = None) -> list:
     return out
 
 
+def _find_subsystem(subs: Path, want: str, ext: str):
+    """Поиск подсистемы по всему дереву: имя или путь 'Родитель/Дитя'.
+
+    Возвращает (файл, каталог-корень для рекурсии) или None. В дереве между
+    уровнями вставляется 'Subsystems': Subsystems/Родитель.xml и
+    Subsystems/Родитель/Subsystems/Дитя.xml.
+    """
+    want = want.strip().strip('/')
+    if not want:
+        return None
+    # индекс: ключ = posix-путь без расширения
+    idx = {str(f.relative_to(subs).with_suffix('')).replace('\\', '/'): f
+           for f in subs.rglob(f'*{ext}')}
+    # 1) точное имя (без пути) — первая попавшаяся с таким basename
+    if '/' not in want:
+        for k, f in idx.items():
+            if k.split('/')[-1] == want:
+                return f
+        return None
+    # 2) путь: вставляем Subsystems между сегментами (все комбинации)
+    segs = [s for s in want.split('/') if s]
+    from itertools import combinations
+    n = len(segs)
+    for r in range(n - 1, -1, -1):          # максимум вставок → минимум
+        for ins in combinations(range(1, n), r):
+            key = ''
+            for i, s in enumerate(segs):
+                key += ('/' if i else '') + s
+                if i + 1 in ins:
+                    key += '/Subsystems'
+            if key in idx:
+                return idx[key]
+            # EDT-форма: каталог подсистемы содержит <имя>/<имя>.mdo
+            if f'{key}/{segs[-1]}' in idx:
+                return idx[f'{key}/{segs[-1]}']
+    return None
+
+
 def t_list_subsystems(a: dict) -> dict:
     """Подсистемы из XML-выгрузки базы + объекты в них.
 
@@ -1455,13 +1493,16 @@ def t_list_subsystems(a: dict) -> dict:
             k, n = o.split('.', 1)
             return f'{_EDT_KIND_RU.get(k, k)}.{n}'
         if want:
-            r = _edt_read_mdo(subs / want / f'{want}.mdo') \
-                or _edt_read_mdo(subs / f'{want}.mdo')
+            f = _find_subsystem(subs, want, '.mdo')
+            if not f:
+                return _err(f'подсистемы {want!r} нет в {subs} (поиск по всему дереву, '
+                            'поддерживается путь вида Родитель/Дитя)')
+            r = _edt_read_mdo(f)
             if not r:
-                return _err(f'подсистемы {want!r} нет в {subs}')
+                return _err(f'не читается {f}')
             name, syn, objs, children = r
             if a.get('include_subsystems', True):
-                objs = _edt_collect(subs, want)
+                objs = _edt_collect(f.parent, f.stem)
             return _text({'ok': True, 'base': b['name'], 'subsystem': name, 'synonym': syn,
                           'format': 'edt', 'objects': sorted({_tr(o) for o in objs}),
                           'count': len(set(objs)), 'child_subsystems': children,
@@ -1488,7 +1529,7 @@ def t_list_subsystems(a: dict) -> dict:
     cc = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(cc)
     want = (a.get('subsystem') or '').strip()
-    files = {f.stem: f for f in subs.glob('*.xml')}
+    files = {f.stem: f for f in subs.rglob('*.xml')}
     if not files:
         return _err(f'в {subs} нет .xml подсистем')
 
@@ -1510,13 +1551,14 @@ def t_list_subsystems(a: dict) -> dict:
         return (name or xml.stem), syn, content, children, in_ci
 
     if want:
-        f = files.get(want) or files.get(loadxml._safe_name(want))
+        f = _find_subsystem(subs, want, '.xml')
         if not f:
-            return _err(f'подсистемы {want!r} нет в {subs} (есть {sorted(files)[:30]}…)')
-        name, syn, objs, children, in_ci = _read(f) or (want, '', [], [], False)
+            return _err(f'подсистемы {want!r} нет в {subs} (поиск по всему дереву, '
+                        'поддерживается путь вида Родитель/Дитя)')
+        name, syn, objs, children, in_ci = _read(f) or (f.stem, '', [], [], False)
         if a.get('include_subsystems', True):
             try:
-                objs = sorted(cc.collect_subsystem_objects(subs, want,
+                objs = sorted(cc.collect_subsystem_objects(f.parent, f.stem,
                                                            translate_content=True))
             except Exception as e:                              # noqa: BLE001
                 return _err(f'collect_subsystem_objects: {e}')
@@ -1754,6 +1796,13 @@ def _job_watch(tool: str, a: dict) -> list:
         return []
 
 
+def _job_file(jid: str) -> Path:
+    from core.paths import DATA_DIR
+    d = Path(DATA_DIR) / 'jobs'
+    d.mkdir(parents=True, exist_ok=True)
+    return d / f'{jid}.json'
+
+
 def _job_run(jid: str, name: str, args: dict):
     j = _JOBS[jid]
     try:
@@ -1764,6 +1813,13 @@ def _job_run(jid: str, name: str, args: dict):
         j['state'] = 'error'
     finally:
         j['finished'] = time.time()
+        try:                                                  # переживает рестарт сервера
+            res = dict(j)
+            res['result'] = j['result']
+            _job_file(jid).write_text(json.dumps(res, ensure_ascii=False, default=str),
+                                      encoding='utf-8')
+        except Exception:                                     # noqa: BLE001
+            pass
 
 
 def _job_submit(name: str, args: dict) -> dict:
@@ -1786,6 +1842,13 @@ def t_job_status(a: dict) -> dict:
     (out-файл 1cv8, 1c_logs тулкита), после завершения — полный результат."""
     jid = str(a.get('job_id') or '')
     j = _JOBS.get(jid)
+    if not j:                                                 # рестарт сервера — читаем с диска
+        f = _job_file(jid)
+        if f.is_file():
+            try:
+                j = json.loads(f.read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                j = None
     if not j:
         return _err(f'задачи {jid!r} нет (job_list — список; живут до рестарта сервера)')
     run = j['state'] == 'running'
@@ -1864,7 +1927,10 @@ TOOLS = [
       'force': {'type': 'boolean'},
       'user': {'type': 'string'}, 'pwd': {'type': 'string'}}, t_run_processing),
     ('run_batch', 'Пакетная команда Конфигуратора: запустить и ДОЖДАТЬСЯ выхода, вернув exit code '
-     'и текст /Out. Для DumpCfg, DumpConfigToFiles, LoadConfigFromFiles, UpdateDBCfg, '
+     'и хвост лога. ВАЖНО: для длинных операций (полный дамп ~5 мин и дольше) передавай '
+     'async: true — ответ придёт сразу с job_id (дальше job_status), иначе HTTP-мост может '
+     'обрубить соединение (WinError 10054) при живом 1cv8 и результат потеряется. '
+     'Поддерживаемые операции: DumpCfg, DumpConfigToFiles, LoadConfigFromFiles, '
      '/ConfigurationRepository* (захват/помещение/обновление), /CheckConfig. Ключи 1С — '
      'extra_keys (например ["/DumpCfgD:\\\\temp\\\\base.cf"]); out — путь для /Out, его содержимое '
      'вернётся в log. Хранилище: objects — список полных имён объектов '
@@ -2069,7 +2135,8 @@ TOOLS = [
      'job_id, дальше поллинг этим инструментом). Во время выполнения: state=running, '
      'elapsed и хвост живых логов (out-файл 1cv8 run_batch_out.txt, 1c_logs тулкита). '
      'После: state=done/error и полный результат инструмента (вывод консоли, exit code, '
-     'захваченные объекты). Задачи живут до рестарта сервера.',
+     'захваченные объекты). Результаты персистентны: переживают рестарт сервера '
+     '(data/jobs/<id>.json).',
      {'job_id': {'type': 'string'}}, t_job_status),
     ('job_list', 'Список фоновых задач: id, инструмент, база, состояние, длительность.',
      {}, t_job_list),
