@@ -46,6 +46,9 @@ def build_cmd(exe: str, mode: str, connect: str,
         parts += ['/N', _q(user)]
     if pwd:
         parts += ['/P', _q(pwd)]
+    # примечание: /N без /P — корректно (пустой пароль подставляется платформой);
+    # /P "" передавать НЕ нужно — на серверном кластере поведение непредсказуемо
+    # (ответ 1С:Напарник, сессия 2db1c91c, + 105 рабочих запусков в launches.log)
     if mode == 'designer' and storage and storage.get('dir'):
         # подключение к хранилищу конфигурации (ключи конфигуратора)
         parts += ['/ConfigurationRepositoryF', _q(storage['dir'])]
