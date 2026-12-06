@@ -26,11 +26,13 @@ def _q(v) -> str:
 
 def build_cmd(exe: str, mode: str, connect: str,
               extra_keys: list[str] | None = None, storage: dict | None = None,
-              user: str = '', pwd: str = '') -> str:
+              user: str = '', pwd: str = '', empty_pwd_explicit: bool = False) -> str:
     """Собрать командную строку запуска (строкой, SM-стиль).
 
     extra_keys — разовые ключи момента (передаются телом запроса, не хранятся);
     user/pwd — пользователь и пароль ИБ (/N /P, настройки базы как в SM).
+    empty_pwd_explicit — пользователь задан, пароля нет, но передать явный /P ""
+    (тоже корректный вариант; по умолчанию /N идёт без /P).
     """
     if mode not in MODES:
         raise ValueError(f'неизвестный режим: {mode}')
@@ -46,9 +48,12 @@ def build_cmd(exe: str, mode: str, connect: str,
         parts += ['/N', _q(user)]
     if pwd:
         parts += ['/P', _q(pwd)]
-    # примечание: /N без /P — корректно (пустой пароль подставляется платформой);
-    # /P "" передавать НЕ нужно — на серверном кластере поведение непредсказуемо
-    # (ответ 1С:Напарник, сессия 2db1c91c, + 105 рабочих запусков в launches.log)
+    elif user and empty_pwd_explicit:
+        # тоже корректный вариант: явный пустой пароль вместо отсутствия /P
+        parts += ['/P', '""']
+    # примечание: оба варианта корректны — /N без /P (платформа подставит пустой
+    # пароль) и /N + /P "" (empty_pwd_explicit); выбор за вызывающим
+    # (1С:Напарник 2db1c91c + 105 рабочих запусков в launches.log без /P)
     if mode == 'designer' and storage and storage.get('dir'):
         # подключение к хранилищу конфигурации (ключи конфигуратора)
         parts += ['/ConfigurationRepositoryF', _q(storage['dir'])]

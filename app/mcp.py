@@ -164,6 +164,8 @@ def t_launch_params(a: dict) -> dict:
         'запускать лучше инструментом launch_base — он сам собирает команду, ждёт фокус и логирует',
         'ключи /AppAutoCheckMode /AppAutoCheckVersion подставляются автоматически (автоподбор версии платформы для серверных баз)',
         'если пользователь не задан и пароля нет — 1С возьмёт пользователя ОС или откроет окно выбора',
+        'пользователь без пароля: по умолчанию /N без /P (платформа подставляет пустой пароль); '
+        'launch_base/run_batch с empty_password=true передадут явный /P "" — тоже корректный вариант',
     ]
     return _text(out)
 
@@ -364,7 +366,8 @@ def _build_cmd(b: dict, a: dict):
     p = (b.get('path') or '').strip()
     if p and not Path(p).is_dir():
         raise ValueError(f'папки базы нет на диске: {p}')
-    return launcher.build_cmd(exe, mode, b['connect'], extra, storage, user, pwd), mode
+    return launcher.build_cmd(exe, mode, b['connect'], extra, storage, user, pwd,
+                              empty_pwd_explicit=bool(a.get('empty_password'))), mode
 
 
 def _check_execute(extra) -> str | None:
@@ -777,7 +780,8 @@ def t_run_batch(a: dict) -> dict:
                                # Без них база с пользователями ИБ падает:
                                # «Пользователь ИБ не идентифицирован» (exit 1, 3–6 с)
                                'user': a.get('user'), 'pwd': a.get('pwd'),
-                               'platform': a.get('platform')})
+                               'platform': a.get('platform'),
+                               'empty_password': a.get('empty_password')})
     t0 = time.time()
     try:
         p = subprocess.run(cmd, timeout=timeout, capture_output=True)
@@ -1969,7 +1973,11 @@ TOOLS = [
                      'description': 'разовые ключи: /Debug, /C ..., /Execute "..."'},
       'user': {'type': 'string'}, 'pwd': {'type': 'string'},
       'restart': {'type': 'boolean', 'description': 'перезапуск: сначала тихо завершить '
-                   'существующие сеансы этой базы, затем запустить (в ответе killed: [pid])'}}, t_launch),
+                   'существующие сеансы этой базы, затем запустить (в ответе killed: [pid])'},
+      'empty_password': {'type': 'boolean',
+                         'description': 'пользователь задан, пароля нет — передать явный /P "" '
+                                        '(тоже корректный вариант; по умолчанию /N идёт без /P, '
+                                        'платформа сама подставляет пустой пароль)'}}, t_launch),
     ('run_processing', 'Открыть базу сразу с внешней обработкой/отчётом: /Execute "файл.epf|erf" '
      'и при необходимости /C "параметры".',
      {'base': {'type': 'string'}, 'processing': {'type': 'string'},
@@ -2019,6 +2027,10 @@ TOOLS = [
       'allow_extra_files': {'type': 'boolean', 'description': 'разрешить загрузку, даже если в git-рабочей копии выгрузки есть изменения вне списка files (по умолчанию — стоп)'},
       'skip_checkers': {'type': 'boolean', 'description': 'не прогонять чекеры форм перед загрузкой (по умолчанию false)'},
       'user': {'type': 'string'}, 'pwd': {'type': 'string'},
+      'empty_password': {'type': 'boolean',
+                         'description': 'пользователь задан, пароля нет — передать явный /P "" '
+                                        '(тоже корректный вариант; по умолчанию /N идёт без /P, '
+                                        'платформа сама подставляет пустой пароль)'},
       'platform': {'type': 'string'}}, t_run_batch),
     ('update_base', 'Обновление базы на поддержке типовым файлом поставщика: бэкап файловой '
      'базы (robocopy, сверка 1Cv8.1CD) → Конфигуратор /UpdateCfg <cf|cfu> + /UpdateDBCfg '
