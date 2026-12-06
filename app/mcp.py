@@ -117,6 +117,57 @@ def _mask(cmd: str) -> str:
     return re.sub(r'(/(?:P|ConfigurationRepositoryP)\s+)("[^"]*"|\S+)', r'\1"***"', cmd)
 
 
+def t_launch_params(a: dict) -> dict:
+    """Параметры запуска базы для всех случаев — чтобы не гадать, как её поднимать.
+
+    Возвращает по режимам (enterprise/designer) точную командную строку (пароли замаскированы),
+    тип подключения (file/server/web), нужен ли /N /P (или база без пароля — тогда ключей нет),
+    строку для COM-коннектора и ключи конфигуратора с хранилищем.
+    """
+    st = _state()
+    b = _resolve(st, a.get('base'))
+    conn = (b.get('connect') or '').strip()
+    kind = 'web' if b.get('ws') else ('server' if conn.lower().replace(' ', '').startswith(('srv=', 'srvr=')) or ';ref=' in conn.lower() else 'file')
+    user = b.get('user') or ''
+    has_pwd = bool(b.get('pwd') or b.get('pwd_cfg'))
+    out = {'ok': True, 'base': b['name'], 'guid': b['guid'], 'connect_type': kind,
+           'connect': _mask(conn), 'user': user, 'password': 'есть (не показываем)' if has_pwd
+           else 'нет — база запускается БЕЗ /P (аутентификация ОС или пустой пароль)',
+           'exe': b.get('exe') or '', 'platform_version': b.get('version') or '',
+           'ws': b.get('ws') or '', 'running_pids': b.get('running_pids') or {}}
+    modes = {}
+    for mode in ('enterprise', 'designer'):
+        try:
+            cmd, _ = _build_cmd(dict(b), {'mode': mode})
+            modes[mode] = {'cmd': _mask(cmd), 'available': True}
+        except ValueError as e:
+            modes[mode] = {'available': False, 'why': str(e)}
+    out['modes'] = modes
+    # COM-коннектор: строка подключения
+    if kind == 'file':
+        m = re.search(r'File="([^"]+)"', conn)
+        out['com_connect'] = f'File="{m.group(1)}"' if m else conn
+    elif kind == 'server':
+        out['com_connect'] = conn        # Srvr=...;Ref=... подходит как есть
+    else:
+        out['com_connect'] = None
+        out['com_note'] = 'веб-базы (ws=) через COM-коннектор не подключаются'
+    stg = b.get('storage') or {}
+    if stg.get('dir'):
+        out['storage'] = {'dir': stg['dir'], 'user': stg.get('user') or '',
+                          'password': 'есть (не показываем)' if stg.get('pwd') or stg.get('password') else 'нет',
+                          'note': 'ключи конфигуратора: /ConfigurationRepositoryF /ConfigurationRepositoryN /P — '
+                                  'launch сам их подставит для designer'}
+    else:
+        out['storage'] = {'dir': '', 'note': 'хранилище не подключено'}
+    out['notes'] = [
+        'запускать лучше инструментом launch_base — он сам собирает команду, ждёт фокус и логирует',
+        'ключи /AppAutoCheckMode /AppAutoCheckVersion подставляются автоматически (автоподбор версии платформы для серверных баз)',
+        'если пользователь не задан и пароля нет — 1С возьмёт пользователя ОС или откроет окно выбора',
+    ]
+    return _text(out)
+
+
 # ---------------------------------------------------------------- инструменты
 def t_status(_a: dict) -> dict:
     st = _state()
@@ -2086,6 +2137,13 @@ TOOLS = [
      {'limit': {'type': 'integer', 'description': 'по умолчанию 15'}}, t_recent),
     ('open_web', 'Открыть веб-базу (ws=) в браузере по умолчанию.',
      {'base': {'type': 'string'}}, t_open_web),
+    ('launch_params', 'Как запускается база 1С — параметры для всех случаев, если непонятно '
+     'как её поднимать (например, без пароля). Возвращает: тип подключения (file/server/web), '
+     'пользователя, есть ли пароль (значение не показываем; без пароля — БЕЗ /P, '
+     'аутентификация ОС), точные командные строки enterprise/designer (пароли замаскированы), '
+     'строку для COM-коннектора, подключение хранилища (ключи /ConfigurationRepository*), '
+     'exe и версию платформы. Команду руками не собирай — launch_base/run_batch делают это сами.',
+     {'base': {'type': 'string'}}, t_launch_params),
     ('list_subsystems', 'Подсистемы конфигурации и объекты в них. Два формата-источника: '
      'XML-выгрузка базы (dump_dir базы или аргумент) и **EDT-репозиторий** — dump_dir '
      'указывает на src EDT-проекта (Subsystems/*.mdo), base тогда можно не задавать. '
@@ -2151,6 +2209,7 @@ REQUIRED = {
     'close_sessions': ['base'],
     'add_base': ['name'], 'add_folder': ['name'], 'move_base': ['base', 'folder'],
     'lock_library': ['base', 'library'], 'support_config': ['base'],
+    'launch_params': ['base'],
 }
 
 
