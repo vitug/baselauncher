@@ -782,6 +782,13 @@ def t_run_batch(a: dict) -> dict:
                                'user': a.get('user'), 'pwd': a.get('pwd'),
                                'platform': a.get('platform'),
                                'empty_password': a.get('empty_password')})
+    # --- авто-бэкап перед ПИШУЩИМИ операциями (тикет #4): копия 1Cv8.1CD (+*.cfl) ---
+    # Только для файловых баз и только когда ключи меняют конфигурацию/БД —
+    # на /Dump* и прочие чтения бэкап не делаем (гигабайты копий ни к чему).
+    try:
+        backup_dir, backup_note = _snapshot_1cd(b, keys, a.get('backup'))
+    except _StopRun as e:
+        return _err(str(e))
     t0 = time.time()
     try:
         p = subprocess.run(cmd, timeout=timeout, capture_output=True)
@@ -805,9 +812,226 @@ def t_run_batch(a: dict) -> dict:
     return _text({'ok': code == 0 and not timed_out, 'exit': code, 'timed_out': timed_out,
                   'seconds': int(time.time() - t0), 'base': b['name'], 'mode': mode,
                   'out_file': out_path, 'log': log_txt, 'cmd': _mask(cmd),
+                  'backup_dir': backup_dir or None, 'backup_note': backup_note,
                   'checker_warnings': keys_extra_note or None,
                   **({'files_loaded': len(loaded_files), 'skipped_support': skipped_support,
                       'list_file': list_file} if loaded_files else {})})
+
+
+# ---------------- тикет #4: бэкап, привязка хранилища, создание базы, пайплайн ----------------
+
+_WRITE_KEYS = ('loadconfigfromfiles', 'updatedbcfg', 'updatecfg', 'configurerepositorycommit',
+               'configurerepositorybindcfg')
+
+
+def _snapshot_1cd(b: dict, keys: list, backup_arg) -> tuple[str, str]:
+    """Копия 1Cv8.1CD (+*.cfl) в data/backups/<база>/<ts>/ перед пишущей операцией.
+
+    Делается только для файловых баз и только если в keys есть пишущие ключи
+    (/LoadConfigFromFiles, /UpdateDBCfg, /UpdateCfg, /ConfigurationRepositoryCommit...).
+    backup=False отключает. Отказ, если база запущена (живой 1Cv8.1CD копировать нельзя).
+    Возвращает (backup_dir, note).
+    """
+    import shutil
+    kl = ' '.join(str(k) for k in keys or []).lower()
+    if backup_arg is False:
+        return '', 'бэкап отключён (backup=false)'
+    if not any(w in kl for w in _WRITE_KEYS):
+        return '', 'операция читающая — бэкап не делался'
+    pids = (b.get('running_pids') or {})
+    live = (pids.get('designer') or []) + (pids.get('enterprise') or [])
+    if live:
+        raise _StopRun('база запущена (PID %s) — копия живого 1Cv8.1CD некорректна; '
+                       'завершите сеансы или backup=false' % live[:4])
+    bpath = (b.get('path') or '').strip()
+    one_cd = Path(bpath) / '1Cv8.1CD' if bpath else None
+    if not one_cd or not one_cd.is_file():
+        return '', 'база серверная/веб или 1Cv8.1CD не найден — бэкап не делался'
+    ts = time.strftime('%Y%m%d_%H%M%S')
+    safe = ''.join(ch if ch.isalnum() or ch in '._-' else '_' for ch in b['name'])[:60]
+    dst = Path('data/backups') / safe / ts
+    dst.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(one_cd, dst / '1Cv8.1CD')
+    for cfl in Path(bpath).glob('1Cv8*.cfl'):
+        shutil.copy2(cfl, dst / cfl.name)
+    if (dst / '1Cv8.1CD').stat().st_size != one_cd.stat().st_size:
+        raise _StopRun('бэкап не сошёлся по размеру — операция не запускалась: %s' % dst)
+    return str(dst), ''
+
+
+class _StopRun(Exception):
+    """Сигнал «дальше не идём» для пайплайновых шагов."""
+
+
+def t_repository_connect(a: dict) -> dict:
+    """Привязать базу к хранилищу конфигурации (/ConfigurationRepositoryBindCfg).
+
+    Обёртка с рабочей комбинацией флагов (-forceReplaceCfg -forceBindAlreadyBindedUser)
+    и человеческими подсказками по типовым ошибкам привязки (тикет #4).
+    """
+    st = _state()
+    b = _resolve(st, str(a.get('base') or ''))
+    s = b.get('storage') or {}
+    if not s.get('dir'):
+        return _err('у базы не задано хранилище (storage dir) — пропишите в карточке базы')
+    keys = [f'/ConfigurationRepositoryBindCfg "{s["dir"]}"']
+    if a.get('force_replace_cfg', True):
+        keys.append('-forceReplaceCfg')
+    if a.get('force_bind_already_binded_user', True):
+        keys.append('-forceBindAlreadyBindedUser')
+    r = t_run_batch({'base': b['guid'], 'extra_keys': keys, 'skip_checkers': True,
+                     'user': a.get('user'), 'pwd': a.get('pwd'),
+                     'backup': False})
+    t = json.loads(r['content'][0]['text'])
+    log = (t.get('log') or '')
+    hints = []
+    if 'Конфигурация не пустая' in log:
+        hints.append('«Конфигурация не пустая!» — нужен -forceReplaceCfg (заменить конфигурацию '
+                     'базы конфигурацией из хранилища; несохранённые правки базы будут потеряны)')
+    if 'уже есть база' in log and 'связанн' in log:
+        hints.append('«у пользователя уже есть база, связанная с данным хранилищем» — нужен '
+                     '-forceBindAlreadyBindedUser (перепривязать пользователя к этой базе)')
+    t['hints'] = hints
+    t['bind_cfg'] = {'dir': s['dir'], 'user': s.get('user') or '', 'pwd_set': bool(s.get('pwd'))}
+    return _text(t)
+
+
+def t_create_base(a: dict) -> dict:
+    """Создать пустую файловую базу (ibcmd infobase create) — тикет #4.
+
+    Конфигуратор в батче базу сам не создаёт («Информационная база не обнаружена!»),
+    поэтому после удаления/переноса 1Cv8.1CD её создаёт ibcmd.
+    """
+    import subprocess
+    path = (a.get('path') or '').strip().strip('"')
+    if not path:
+        return _err('укажите path — каталог новой базы (родительский, без 1Cv8.1CD)')
+    p = Path(path)
+    if (p / '1Cv8.1CD').is_file():
+        return _err('база уже существует: %s' % (p / '1Cv8.1CD'))
+    st = _state()
+    exe = (a.get('platform') or '').strip()
+    if exe and not Path(exe).is_file():
+        return _err('platform exe не найден: %s' % exe)
+    if not exe:
+        fam = (st.get('defaults') or {}).get('default_family') or '8.3'
+        for pl in st['platforms']:
+            if pl.get('family') == fam and pl.get('exe') and Path(pl['exe']).is_file():
+                exe = pl['exe']
+                break
+    if not exe:
+        return _err('не нашли exe платформы — укажите platform (путь к 1cv8.exe)')
+    ibcmd = Path(exe).parent / 'ibcmd.exe'
+    if not ibcmd.is_file():
+        return _err('ibcmd.exe не найден рядом с платформой: %s' % ibcmd)
+    locale = (a.get('locale') or 'ru_RU').strip()
+    p.mkdir(parents=True, exist_ok=True)
+    args = [str(ibcmd), 'infobase', 'create', f'--db-path={p}', f'--locale={locale}']
+    r = subprocess.run(args, capture_output=True, timeout=600)
+    out = (r.stdout or b'') + (r.stderr or b'')
+    txt = out.decode('utf-8', 'replace') or ''
+    created = (p / '1Cv8.1CD').is_file()
+    return _text({'ok': r.returncode == 0 and created, 'exit': r.returncode,
+                  'path': str(p), 'created': created, 'ibcmd': str(ibcmd),
+                  'log': txt[-1500:], 'note': 'база создана; регистрируйте её в ланчере '
+                          'обычным импортом (кнопка «Добавить»/ importer), если нужна в списке'})
+
+
+def t_upload_files_pipeline(a: dict) -> dict:
+    """Пайплайн заливки правок в базу под хранилищем (тикет #4, порт repo_upload_pipeline).
+
+    Шаги (каждый упал => СТОП): бэкап 1Cv8.1CD → UUID-проверка (объект пересоздан = стоп)
+    → захват объектов хранилища → частичные загрузки проходами (порядок важен: сначала
+    зависимости — картинки/стили/шаблоны/общие модули, потом объекты с формами; иначе XDTO
+    на ссылках ещё не залитых картинок) → контрольный /DumpConfigToFiles со сверкой
+    залитых файлов с источником → (опция) коммит в хранилище.
+    """
+    st = _state()
+    b = _resolve(st, str(a.get('base') or ''))
+    merge_root = (a.get('merge_root') or '').strip().strip('"')
+    if not merge_root or not Path(merge_root).is_dir():
+        return _err('укажите merge_root — каталог-источник правок (дерево XML-выгрузки)')
+    passes = a.get('passes') or []
+    if not passes or not any(p.get('files') for p in passes):
+        return _err('укажите passes: [{"name":"deps","files":[...]},{"name":"forms","files":[...]}] '
+                    '— порядок важен: сначала зависимости, потом объекты с формами')
+    lock_objects = [str(o).strip() for o in (a.get('lock_objects') or []) if str(o).strip()]
+    import xml.etree.ElementTree as _ET
+    all_files = sorted({f for p in passes for f in p.get('files') or []})
+    # --- 0. UUID-проверка: объект пересоздан (новый id в .xml) => стоп ДО всего ---
+    uuid_bad = []
+    for rel, expect in (a.get('uuid_map') or {}).items():
+        f = Path(merge_root) / rel
+        try:
+            got = _ET.parse(f).getroot().attrib.get('id')
+        except (_ET.ParseError, OSError) as e:
+            uuid_bad.append(f'{rel}: не парсится ({e})')
+            continue
+        if got != expect:
+            uuid_bad.append(f'{rel}: в merge id={got}, в хранилище {expect} — объект '
+                            f'пересоздан, верни исходный UUID перед заливкой')
+    if uuid_bad:
+        return _text({'ok': False, 'stopped_at': 'uuid_check', 'uuid_problems': uuid_bad[:30]})
+    steps = []
+    # --- 1. захват (если заданы объекты; новые объекты верхнего уровня => Configuration) ---
+    if lock_objects:
+        r = t_run_batch({'base': b['guid'], 'extra_keys': ['/ConfigurationRepositoryLock'],
+                         'objects': lock_objects, 'skip_checkers': True, 'backup': False,
+                         'user': a.get('user'), 'pwd': a.get('pwd')})
+        t = json.loads(r['content'][0]['text'])
+        steps.append({'step': 'lock', 'ok': t.get('ok'), 'log': (t.get('log') or '')[-600:]})
+        if not t.get('ok'):
+            return _text({'ok': False, 'stopped_at': 'lock', 'steps': steps})
+    # --- 2. проходы загрузки (первый проход делает бэкап: ключ /LoadConfigFromFiles пишущий) ---
+    for p in passes:
+        r = t_run_batch({'base': b['guid'],
+                         'extra_keys': [f'/LoadConfigFromFiles "{merge_root}"'],
+                         'root': merge_root, 'files': p.get('files') or [],
+                         'skip_checkers': a.get('skip_checkers'),
+                         'user': a.get('user'), 'pwd': a.get('pwd'),
+                         'backup': a.get('backup')})
+        t = json.loads(r['content'][0]['text'])
+        steps.append({'step': 'load:%s' % p.get('name'), 'ok': t.get('ok'),
+                      'files': len(p.get('files') or []), 'backup_dir': t.get('backup_dir'),
+                      'log': (t.get('log') or '')[-600:]})
+        if not t.get('ok'):
+            return _text({'ok': False, 'stopped_at': 'load:%s' % p.get('name'), 'steps': steps})
+    # --- 3. контрольный дамп + сверка ---
+    if a.get('verify', True):
+        vd = Path('data/backups') / 'verify_dump'
+        import shutil as _sh
+        _sh.rmtree(vd, ignore_errors=True)
+        r = t_run_batch({'base': b['guid'],
+                         'extra_keys': [f'/DumpConfigToFiles "{vd}"', '-Format', 'Hierarchical'],
+                         'skip_checkers': True, 'backup': False,
+                         'user': a.get('user'), 'pwd': a.get('pwd')})
+        t = json.loads(r['content'][0]['text'])
+        if not t.get('ok'):
+            return _text({'ok': False, 'stopped_at': 'verify_dump', 'steps': steps})
+        def _norm(x: bytes) -> bytes:
+            return x.lstrip(b'\xef\xbb\xbf').replace(b'\r\n', b'\n')
+        bad = []
+        for rel in all_files:
+            s, d = Path(merge_root) / rel, vd / rel
+            if not d.is_file():
+                bad.append('нет в базе: %s' % rel)
+            elif _norm(s.read_bytes()) != _norm(d.read_bytes()):
+                bad.append('расхождение: %s' % rel)
+        steps.append({'step': 'verify', 'ok': not bad, 'files_checked': len(all_files),
+                      'bad': bad[:30]})
+        if bad:
+            return _text({'ok': False, 'stopped_at': 'verify', 'steps': steps})
+    # --- 4. коммит ---
+    if a.get('commit') and lock_objects:
+        r = t_run_batch({'base': b['guid'], 'extra_keys': ['/ConfigurationRepositoryCommit'],
+                         'objects': lock_objects, 'skip_checkers': True, 'backup': False,
+                         'user': a.get('user'), 'pwd': a.get('pwd')})
+        t = json.loads(r['content'][0]['text'])
+        steps.append({'step': 'commit', 'ok': t.get('ok'), 'log': (t.get('log') or '')[-600:]})
+        if not t.get('ok'):
+            return _text({'ok': False, 'stopped_at': 'commit', 'steps': steps})
+    return _text({'ok': True, 'base': b['name'], 'files_total': len(all_files),
+                  'steps': steps, 'committed': bool(a.get('commit'))})
 
 
 def t_update_base(a: dict) -> dict:
@@ -1257,23 +1481,62 @@ def t_base_users(a: dict) -> dict:
     from core import com
     st = _state()
     b = _resolve(st, str(a.get('base') or ''))
-    user = str(a.get('user') or b.get('user') or '').strip()
-    pwd = a.get('pwd')
-    if pwd is None:
-        pwd = b.get('pwd') or ''
-    res = com.probe_async(b.get('connect') or '', user, str(pwd), b.get('exe') or '',
-                          float(a.get('timeout') or 90), want_users=True,
-                          base_version=b.get('version') or '')
+    timeout = float(a.get('timeout') or 90)
+    # --- креды: аргумент → сохранённые у базы; иначе dev-фолбэк Администратор+пустой ---
+    cand = []
+    au, ap = str(a.get('user') or '').strip(), a.get('pwd')
+    if au or (b.get('user') or '').strip():
+        cand.append(('аргумент/сохранённые', au or str(b.get('user') or '').strip(),
+                     str(ap if ap is not None else (b.get('pwd') or ''))))
+    # dev-конвенция: пароли dev-баз пустые, типовой админ — «Администратор»
+    if not au:
+        cand.append(('dev-фолбэк: Администратор + пустой пароль', 'Администратор', ''))
+    cand.append(('без пользователя (выбор ОС/окно)', '', ''))
+    res, used = {}, ''
+    for src, user, pwd in cand:
+        res = com.probe_async(b.get('connect') or '', user, pwd, b.get('exe') or '',
+                              timeout, want_users=True,
+                              base_version=b.get('version') or '')
+        res['cred_source'] = src
+        res['user_used'] = user
+        if res.get('ok'):
+            used = src
+            break
     names = [str(r.get('Имя') or '').strip() for r in (res.get('users') or [])]
     return _text({'ok': bool(res.get('ok')), 'base': b['name'], 'users': [n for n in names if n],
                   'users_count': res.get('users_count'), 'platform': res.get('com_platform') or '',
                   'users_table': res.get('users_table') or '',
                   'users_source': res.get('users_source') or '',
+                  'user_used': res.get('user_used') or '',
+                  'cred_source': res.get('cred_source') or '',
+                  'tried_empty_password': 'пустой пароль' in (res.get('cred_source') or ''),
                   'error': res.get('error') or '', 'hint': res.get('hint') or '',
                   'users_error': res.get('users_error') or '',
                   'users_ib_error': res.get('users_ib_error') or '',
-                  'note': ('' if names else
-                           'в базе нет зарегистрированных пользователей ИБ (это не ошибка подключения)')})
+                  'note': ('подключились с кредами: %s' % used if used else
+                           'подключение не удалось ни с одними кредами — см. error')})
+
+
+def t_com_credentials(a: dict) -> dict:
+    """Креды для COM-подключения к базе (для внешних скриптов засева и т.п.).
+
+    Возвращает строку подключения, пользователя и пароль (сохранённые у базы).
+    Если сохранённых нет — подсказка: dev-базы обычно «Администратор» + пустой пароль
+    (проверяется base_users), пароль НЕ выдумываем.
+    """
+    st = _state()
+    b = _resolve(st, str(a.get('base') or ''))
+    user = str(b.get('user') or '').strip()
+    pwd = str(b.get('pwd') or '')
+    from core import com
+    return _text({'base': b['name'], 'connect': b.get('connect') or '',
+                  'com_conn_string': com._conn_string(b.get('connect') or '', user, pwd),
+                  'user': user, 'pwd': pwd if pwd else '',
+                  'pwd_set': bool(pwd), 'exe': b.get('exe') or '',
+                  'note': ('' if user else
+                           'логин не сохранён: типовая dev-конвенция — Администратор с пустым '
+                           'паролем; список пользователей ИБ даст base_users, там же видно, '
+                           'какими кредами подключились')})
 
 
 def t_platforms(_a: dict) -> dict:
@@ -2031,6 +2294,9 @@ TOOLS = [
                          'description': 'пользователь задан, пароля нет — передать явный /P "" '
                                         '(тоже корректный вариант; по умолчанию /N идёт без /P, '
                                         'платформа сама подставляет пустой пароль)'},
+      'backup': {'type': 'boolean', 'description': 'авто-бэкап 1Cv8.1CD перед пишущей операцией '
+                   '(LoadConfigFromFiles/UpdateDBCfg/RepositoryCommit...) в data/backups/<база>/<ts>/; '
+                   'по умолчанию true, на читающих операциях (/Dump*) не делается'},
       'platform': {'type': 'string'}}, t_run_batch),
     ('update_base', 'Обновление базы на поддержке типовым файлом поставщика: бэкап файловой '
      'базы (robocopy, сверка 1Cv8.1CD) → Конфигуратор /UpdateCfg <cf|cfu> + /UpdateDBCfg '
@@ -2047,6 +2313,37 @@ TOOLS = [
       'check': {'type': 'boolean', 'description': 'проверить версию после (COM), по умолчанию true'},
       'out': {'type': 'string'}, 'timeout': {'type': 'number'},
       'allow_running': {'type': 'boolean'}}, t_update_base),
+    ('repository_connect', 'Привязать базу к хранилищу конфигурации (/ConfigurationRepositoryBindCfg) '
+     'с рабочей комбинацией флагов -forceReplaceCfg -forceBindAlreadyBindedUser (по умолчанию оба '
+     'включены). При типовых ошибках («Конфигурация не пустая!», «у пользователя уже есть база, '
+     'связанная с данным хранилищем») возвращает hints, какой флаг нужен. Хранилище должно быть '
+     'прописано у базы (storage dir).',
+     {'base': {'type': 'string'},
+      'force_replace_cfg': {'type': 'boolean', 'description': 'по умолчанию true'},
+      'force_bind_already_binded_user': {'type': 'boolean', 'description': 'по умолчанию true'},
+      'user': {'type': 'string'}, 'pwd': {'type': 'string'}}, t_repository_connect),
+    ('create_base', 'Создать пустую файловую базу ibcmd infobase create (конфигуратор в батче '
+     'сам базу не создаёт — «Информационная база не обнаружена!»). path — каталог базы '
+     '(родительский, без 1Cv8.1CD); platform — путь к 1cv8.exe (по умолчанию платформа '
+     'семейства по умолчанию); locale — по умолчанию ru_RU.',
+     {'path': {'type': 'string'}, 'platform': {'type': 'string'},
+      'locale': {'type': 'string'}}, t_create_base),
+    ('upload_files_pipeline', 'Пайплайн заливки правок в базу под хранилищем одним вызовом: '
+     'UUID-проверка (объект пересоздан = стоп ДО всего) → захват объектов → частичные загрузки '
+     'проходами (порядок важен: сначала зависимости — картинки/стили/шаблоны, потом объекты с '
+     'формами; иначе XDTO) с авто-бэкапом 1Cv8.1CD перед первой загрузкой → контрольный '
+     '/DumpConfigToFiles со сверкой файлов с источником → (commit=true) помещение в хранилище. '
+     'merge_root — каталог-источник правок; passes=[{name, files[]}]; lock_objects — полные '
+     'имена (новые объекты верхнего уровня => добавить Configuration); uuid_map={rel: uuid} — '
+     'карта эталонных UUID. Каждый шаг падает => СТОП, в ответе stopped_at и шаги в steps. '
+     'Для длинных заливок async: true.',
+     {'base': {'type': 'string'}, 'merge_root': {'type': 'string'},
+      'passes': {'type': 'array', 'items': {'type': 'object'}},
+      'lock_objects': {'type': 'array', 'items': {'type': 'string'}},
+      'uuid_map': {'type': 'object'},
+      'commit': {'type': 'boolean'}, 'verify': {'type': 'boolean', 'description': 'по умолчанию true'},
+      'skip_checkers': {'type': 'boolean'}, 'backup': {'type': 'boolean', 'description': 'по умолчанию true'},
+      'user': {'type': 'string'}, 'pwd': {'type': 'string'}}, t_upload_files_pipeline),
     ('git_baseline', 'Сделать каталог XML-выгрузки базы git-репозиторием: ветка xml-state, '
      'автокоммит baseline (после первичной выгрузки XML). Дальше контроль изменений — git: '
      'dump_changes показывает git status/diff, а run_batch с files блокирует загрузку, если '
@@ -2125,10 +2422,17 @@ TOOLS = [
      'пользователей ИБ, не зависит от наличия справочника Пользователи), с откатом на справочник '
      'Пользователи/ПользователиИБ конфигурации. В ответе users (имена), users_source (откуда взят), '
      'users_count, users_ib_error. Пустой список — в базе нет зарегистрированных пользователей, '
-     'это не ошибка. Нужны логин/пароль с правами администрирования ИБ. Логин затем пишется '
+     'это не ошибка. Креды: аргумент user/pwd → сохранённые у базы; если логин не сохранён — '
+     'dev-фолбэк «Администратор + пустой пароль» (в ответе cred_source видно, чем подключились, '
+     'tried_empty_password=true — пробовали пустой пароль). Найденный логин затем пишется '
      'через set_credentials.',
      {'base': {'type': 'string'}, 'user': {'type': 'string'}, 'pwd': {'type': 'string'},
       'timeout': {'type': 'number'}}, t_base_users),
+    ('com_credentials', 'Креды для COM-подключения к базе (строка подключения, пользователь, '
+     'пароль) — для внешних скриптов засева/COM-автоматизации, чтобы не хардкодить учётки. '
+     'Отдаёт только сохранённое у базы; пароль НЕ выдумывает — если логина нет, подсказка '
+     'dev-конвенции (Администратор + пустой, проверить base_users).',
+     {'base': {'type': 'string'}}, t_com_credentials),
     ('base_cache', 'Кэш клиента 1С для одной базы: what=info (размеры), config (кэш программы/конфигурации: '
      '%LOCALAPPDATA%/1C/1cv8/<guid> — Config, ConfigSave, SICache, cgf-cache, cfgrepo), '
      'user (настройки пользователя: %APPDATA%/1C/1cv8/<guid> — 1cv8.pfl, def.usr), '
