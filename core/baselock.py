@@ -31,16 +31,22 @@ def _base_path(connect: str) -> str:
     return _norm(procs.parse_session(connect or '').get('path') or '')
 
 
-def sessions_of(base: dict) -> list[dict]:
-    """Живые клиентские сеансы, относящиеся к этой базе (файловый путь или Srvr+Ref)."""
+def sessions_of(base: dict, mode: str = '') -> list[dict]:
+    """Живые клиентские сеансы, относящиеся к этой базе (файловый путь или Srvr+Ref).
+
+    mode ('designer'|'enterprise'|'') — отбор ещё и по режиму сеанса
+    (для «завершить только конфигуратор/только предприятие»)."""
     connect = base.get('connect') or ''
     path = _base_path(connect)
     srv = ref = ''
     if not path:
         s = procs.parse_session(connect)
         srv, ref = _norm(s.get('server') or ''), _norm(s.get('ref') or '')
+    mode = str(mode or '').strip().lower()
     out = []
     for s in procs.running_sessions():
+        if mode and str(s.get('mode') or '').lower() != mode:
+            continue
         if path and _norm(s.get('path') or '') == path:
             out.append(s)
         elif srv and ref and _norm(s.get('server') or '') == srv \
@@ -49,9 +55,11 @@ def sessions_of(base: dict) -> list[dict]:
     return out
 
 
-def terminate_sessions(base: dict, timeout: float = 20.0) -> dict:
-    """Принудительно завершить сеансы этой базы (taskkill /F по pid)."""
-    victims = sessions_of(base)
+def terminate_sessions(base: dict, timeout: float = 20.0, mode: str = '') -> dict:
+    """Принудительно завершить сеансы этой базы (taskkill /F по pid).
+
+    mode — необязательный отбор по режиму ('designer'/'enterprise')."""
+    victims = sessions_of(base, mode)
     killed, failed = [], []
     for s in victims:
         pid = s.get('pid')
@@ -68,12 +76,13 @@ def terminate_sessions(base: dict, timeout: float = 20.0) -> dict:
             'count': len(victims)}
 
 
-def close_sessions(base: dict, timeout: float = 0) -> dict:
+def close_sessions(base: dict, timeout: float = 0, mode: str = '') -> dict:
     """Лёгкое завершение сеансов базы БЕЗ режима обслуживания.
 
     Отбор тот же, что у terminate_sessions — только сеансы этой базы по её пути/
     Srvr+Ref в командной строке, никогда «по имени образа». Блокировку запуска
     НЕ ставит: базу можно сразу запускать снова (restart перед прогонами/тестами).
+    mode — необязательный отбор по режиму сеанса ('designer'/'enterprise').
 
     timeout (сек) > 0 — сначала мягкое закрытие (taskkill без /F = WM_CLOSE,
     1С успевает корректно завершить транзакции), ожидание до timeout, затем
@@ -97,9 +106,9 @@ def close_sessions(base: dict, timeout: float = 0) -> dict:
             except Exception:                      # noqa: BLE001
                 pass
         deadline = time.time() + timeout
-        while time.time() < deadline and sessions_of(base):
+        while time.time() < deadline and sessions_of(base, mode):
             time.sleep(0.5)
-    rest = terminate_sessions(base)               # мягко не закрылись — /F
+    rest = terminate_sessions(base, mode=mode)    # мягко не закрылись — /F
     killed = rest.get('killed') or []
     closed = soft_closed + killed
     return {'ok': not rest.get('failed'), 'soft_closed': soft_closed,

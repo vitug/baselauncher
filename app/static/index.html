@@ -1650,6 +1650,37 @@ async function clearBaseCacheNow(guid,what){
     msg+='\n\nСеансы этой базы открыты — закройте 1С и повторите, чтобы очистить полностью.';
   toast(msg, 10000);
 }
+/* ---------- завершение сеансов базы (принудительно, с подтверждением) ---------- */
+function askKillSession(guid,mode){
+  const b=(STATE.bases||[]).find(x=>x.guid===guid)||{};
+  const lab=mode==='designer'?'конфигуратор':(mode==='enterprise'?'предприятие':'все сеансы');
+  const pids=(b.running_pids||{});
+  const list=(mode?( [pids[mode]] ):(Object.values(pids))).filter(Boolean);
+  const lines=[
+    '«'+(b.name||guid)+'» — '+lab+' будет принудительно завершён (taskkill /F).',
+    list.length?('PID: '+list.join(', ')):'',
+    '',
+    '1С не успеет корректно завершиться: несохранённые правки и транзакции будут потеряны, возможна блокировка базы до следующего запуска.',
+    'Затрагиваются только сеансы этой базы (по её пути в командной строке), чужие базы не трогаются.',
+  ].filter(Boolean);
+  askBox('Завершить '+lab+' принудительно?',lines.join('\n'),[
+    {t:'Завершить',cls:'del',f:()=>killSessionNow(guid,mode)},
+    {t:'Отмена',primary:true},
+  ]);
+}
+async function killSessionNow(guid,mode){
+  const b=(STATE.bases||[]).find(x=>x.guid===guid)||{};
+  stat('завершаю сеансы…');
+  let j={};
+  try{ j=await postJSON('/api/base/'+guid+'/sessions/close',{timeout:0,mode:mode||''}); }
+  catch(e){ stat('не удалось завершить: '+e,'err'); return }
+  if(j.error){ stat('не удалось завершить: '+j.error,'err'); toast('Не удалось завершить: '+j.error,8000); return }
+  const done=(j.closed&&j.closed.length)||(j.killed&&j.killed.length)||0;
+  stat('«'+(b.name||guid)+'»: сеансы завершены ('+done+' шт.)','ok');
+  toast('Сеансы завершены принудительно: '+(done?done:'0')+' шт.'+(j.count?' · найдено: '+j.count:'')
+    +((j.failed&&j.failed.length)?'\nНе закрылись PID: '+j.failed.join(', '):''),9000);
+  syncState(); pollSessions();
+}
 /* ---------- серверные операции через COM ---------- */
 async function postJSON(url,body){
   const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},
@@ -2755,6 +2786,20 @@ function ctxShow(x,y,guid){
     '%APPDATA%\\1C\\1cv8\\<guid>: 1cv8.pfl, def.usr — интерфейсные настройки (окна, панели, отборы)');
   mki(subK,'Очистить кэш — общий, для всех пользователей ПК…',()=>{ctxClose();askBaseCache(guid,'program')},'',
     'удаляется %PROGRAMDATA%\\1C\\1cv8\\<guid>: общий кэш базы на этом компьютере');
+  /* завершение сеансов — подменю (только живые режимы этой базы) */
+  const rModes=(b.running_modes||[]);
+  if(rModes.length){
+    const subX=mkSub('Завершить…','принудительно закрыть живые сеансы этой базы (по PID из её CommandLine, чужие базы не трогаются)');
+    if(rModes.includes('designer'))mki(subX,'Завершить конфигуратор…',
+      ()=>{ctxClose();askKillSession(guid,'designer')},'danger',
+      'taskkill /F по PID сеанса конфигуратора этой базы: 1С не успеет завершить транзакции — несохранённые правки в конфигураторе будут потеряны');
+    if(rModes.includes('enterprise'))mki(subX,'Завершить предприятие…',
+      ()=>{ctxClose();askKillSession(guid,'enterprise')},'danger',
+      'taskkill /F по PID сеанса предприятия этой базы: 1С не успеет корректно завершиться — возможна блокировка базы до следующего запуска');
+    if(rModes.length>1)mki(subX,'Завершить все сеансы…',
+      ()=>{ctxClose();askKillSession(guid,'')},'danger',
+      'taskkill /F по PID всех сеансов этой базы (и конфигуратор, и предприятие)');
+  }
   /* выгрузка/загрузка — подменю (только файловые базы) */
   if(b.path&&!b.ws){
     const subD=mkSub('Выгрузка / загрузка…','.dt-архивы, проверка базы данных, конфигурация в XML и обратно');

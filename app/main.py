@@ -16,7 +16,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from core import (audit, baselock, cache, com, config, dbtools, dumpxml, hotkey, importer,
                   launcher, loadxml, netcheck, platforms_share, procs, tray, v8i_writer, watch)
 
-app = FastAPI(title='BaseLauncher', version='0.39.0')
+app = FastAPI(title='BaseLauncher', version='0.39.1')
 PORT = int(__import__('os').environ.get('BL_PORT') or 8797)
 
 
@@ -1236,6 +1236,8 @@ async def base_sessions_close(guid: str, req: Request):
     Отбор сеансов — по пути/Srvr+Ref этой базы в CommandLine (как maintenance
     kick_sessions), блокировка запуска НЕ ставится. timeout (сек) — мягкое
     закрытие (WM_CLOSE), затем принудительное добивание оставшихся; 0 — сразу /F.
+    mode ('designer'|'enterprise') — завершить только сеансы этого режима
+    (например, закрыть конфигуратор, не трогая предприятие).
     Нет сеансов → count: 0 (не ошибка)."""
     _, base = _base_or_404(guid)
     if not base:
@@ -1245,8 +1247,14 @@ async def base_sessions_close(guid: str, req: Request):
         body = await req.json()
     except Exception:                       # noqa: BLE001
         pass
-    res = baselock.close_sessions(base, float(body.get('timeout') or 0))
+    mode = str(body.get('mode') or '').strip().lower()
+    if mode not in ('designer', 'enterprise', ''):
+        return JSONResponse({'error': 'mode должен быть designer, enterprise или пусто'},
+                             status_code=400)
+    res = baselock.close_sessions(base, float(body.get('timeout') or 0), mode=mode)
     res['base'] = base.get('name')
+    if mode:
+        res['mode'] = mode
     return res
 
 

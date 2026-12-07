@@ -1365,12 +1365,19 @@ def t_close_sessions(a: dict) -> dict:
     Для сценария «перезапустить клиент перед прогоном» (TestPilot/автотесты,
     динамическое обновление). Отбор — по CommandLine этой базы (как
     base_maintenance kick_sessions), чужие базы не затрагиваются.
+    mode ('designer'/'enterprise') — завершить только сеансы этого режима
+    (например, прибить конфигуратор, не трогая предприятие).
     Нет сеансов → count: 0 (не ошибка)."""
     from core import baselock
     st = _state()
     b = _resolve(st, str(a.get('base') or ''))
-    res = baselock.close_sessions(b, float(a.get('timeout') or 0))
+    mode = str(a.get('mode') or '').strip().lower()
+    if mode not in ('designer', 'enterprise', ''):
+        return _text({'error': 'mode должен быть designer, enterprise или пусто'})
+    res = baselock.close_sessions(b, float(a.get('timeout') or 0), mode=mode)
     res['base'] = b['name']
+    if mode:
+        res['mode'] = mode
     return _text(res)
 
 
@@ -2394,8 +2401,11 @@ TOOLS = [
      'и динамического обновления. Отбор сеансов — по пути/Srvr+Ref этой базы в командной '
      'строке (как base_maintenance kick_sessions), чужие базы не затрагиваются. '
      'timeout (сек) — мягкое закрытие (WM_CLOSE), затем принудительное; 0 — сразу /F. '
+     'mode (designer|enterprise) — завершить только сеансы этого режима '
+     '(например, прибить конфигуратор, не трогая предприятие). '
      'Нет сеансов → count: 0 (не ошибка).',
-     {'base': {'type': 'string'}, 'timeout': {'type': 'number'}}, t_close_sessions),
+     {'base': {'type': 'string'}, 'timeout': {'type': 'number'},
+      'mode': {'type': 'string', 'enum': ['designer', 'enterprise']}}, t_close_sessions),
     ('base_cominfo', 'Подключиться к базе по COM (comcntr.dll) и получить: имя, версию и '
      'разработчика конфигурации, режим совместимости, поддержку расширений, пользователей ИБ '
      '(всего/активных, список), текст ошибки подключения. Нужны логин/пароль пользователя ИБ '
