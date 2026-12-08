@@ -14,9 +14,9 @@ from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
 from core import (audit, baselock, cache, com, config, dbtools, dumpxml, hotkey, importer,
-                  launcher, loadxml, netcheck, platforms_share, procs, tray, v8i_writer, watch)
+                  launcher, loadxml, netcheck, platforms_share, procs, tray, v8i_guard, v8i_writer, watch)
 
-app = FastAPI(title='BaseLauncher', version='0.39.1')
+app = FastAPI(title='BaseLauncher', version='0.39.2')
 PORT = int(__import__('os').environ.get('BL_PORT') or 8797)
 
 
@@ -67,6 +67,9 @@ def _startup():
     отдельном виртуальном столе Windows — см. core/vdesk.py.
     """
     from core import paths
+    # сторож ibases.v8i: платформа 1С при пересохранении может выкинуть
+    # Connect=Ws у веб-баз — восстанавливаем из бэкапов (см. core/v8i_guard.py)
+    v8i_guard.start()
     if not paths.DEV:
         hotkey.start(PORT)      # клавиша Ctrl+Shift+S + сторож геометрии окна
     else:
