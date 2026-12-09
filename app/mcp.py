@@ -113,8 +113,9 @@ def _full(b: dict) -> dict:
 
 
 def _mask(cmd: str) -> str:
-    """Не отдавать пароли в командной строке (/P, /ConfigurationRepositoryP)."""
-    return re.sub(r'(/(?:P|ConfigurationRepositoryP)\s+)("[^"]*"|\S+)', r'\1"***"', cmd)
+    """Не отдавать пароли в командной строке/строке подключения (тикет #16, core.secretmask)."""
+    from core.secretmask import mask_secrets
+    return mask_secrets(cmd)
 
 
 def t_launch_params(a: dict) -> dict:

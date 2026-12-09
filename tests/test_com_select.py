@@ -111,11 +111,14 @@ class TestCandidatePlatforms(unittest.TestCase):
         self.assertEqual(vers, ['8.3.20.1', '8.3.27.100', '8.3.25.1336'])
 
     def test_family_filter(self):
+        # тикет #10: 8.5.x в COM-кандидатах НЕТ (comcntr — заглушка без V83.COMConnector),
+        # для 8.5-клиента корректен фолбэк на 8.3-платформу (проверено на проде:
+        # база 8.3-формата с exe 8.5.4.5073 подключилась через 8.3.27.2325)
         _mkplat(self.root, '8.3.25.1336')
         exe85 = _mkplat(self.root, '8.5.100.1')
         plats = com.candidate_platforms(exe85, '', roots=self.roots)
         self.assertEqual(len(plats), 1)
-        self.assertIn('8.5.100.1', plats[0])
+        self.assertIn('8.3.25.1336', plats[0])
 
 
 class TestExtensions(unittest.TestCase):

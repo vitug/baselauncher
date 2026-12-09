@@ -108,8 +108,9 @@ def launch_elevated(cmd: str) -> bool:
 
 
 def log_launch(base: str, mode: str, pid: int, cmd: str, guid: str | None = None):
-    # пароли в командной строке в лог не пишем
-    safe = re.sub(r'(/(?:P|ConfigurationRepositoryP))\s+"[^"]*"', r'\1 "***"', cmd or '')
+    # пароли в командной строке в лог не пишем (тикет #16: общий маскер core.secretmask)
+    from .secretmask import mask_secrets
+    safe = mask_secrets(cmd or '')
     rec = {'ts': datetime.now().isoformat(timespec='seconds'),
            'base': base, 'mode': mode, 'pid': pid, 'cmd': safe}
     if guid:

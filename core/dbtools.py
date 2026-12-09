@@ -10,6 +10,8 @@ import subprocess
 import threading
 from pathlib import Path
 
+from .secretmask import mask_secrets  # noqa: F401 — реэкспорт для dumpxml и точек маскировки (тикет #16)
+
 # guid -> {state, dt, started, finished, log, error, backup, cmd}
 RESTORE = {}
 _LOCK = threading.Lock()
@@ -123,6 +125,7 @@ def start_restore(guid: str, base: dict, dt: str, backup: bool = True) -> dict:
             pr = subprocess.run(cmd, capture_output=True, timeout=6 * 3600,
                                 creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
             out = (_decode(pr.stdout or b'') + _decode(pr.stderr or b'')).strip()
+            out = mask_secrets(out)                 # тикет #16: эхо команды может нести пароль
             if out:
                 log.append(out[-4000:])
             if pr.returncode != 0:

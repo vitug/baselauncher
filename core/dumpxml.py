@@ -125,6 +125,7 @@ def _work(queue: list):
                                     creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
                 text = (dbtools._decode(pr.stdout or b'') +
                         dbtools._decode(pr.stderr or b'')).strip()
+                text = dbtools.mask_secrets(text)   # тикет #16: эхо команды может нести пароль
                 if pr.returncode != 0:
                     raise RuntimeError('ibcmd вернул код %s: %s'
                                        % (pr.returncode, text[-800:] or 'без вывода'))
