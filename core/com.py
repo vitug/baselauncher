@@ -9,6 +9,8 @@ per-user ключом `regsvr32 /s /n /i:<bin>`. Через соединение
 Ограничения (проверено): в COMConnection нет `ВыполнитьКод`/`ПолучитьСеансы`, поэтому
 произвольный код BSL не выполняется и список сеансов берём из процессов (core/procs.py).
 """
+import contextlib
+import os
 import subprocess
 import threading
 import re
@@ -125,10 +127,10 @@ def pick_connector_exe(exe: str, base_version: str = '', roots=None) -> str:
 
 
 def _register_bin(bin_dir: str) -> str:
-    """Зарегистрировать comcntr.dll ИЗ ЭТОГО каталога per-user (regsvr32 /s /n /i:bin).
+    """[устаревший путь] Зарегистрировать comcntr.dll ИЗ ЭТОГО каталога per-user.
 
-    Всегда регистрирует именно указанную версию: под каждую базу подбирается
-    «нужная версия платформы». '' — ок, иначе текст ошибки.
+    Оставлен для ручного восстановления; рабочие вызовы используют
+    temp_comcntr() — временную HKCU-регистрацию с откатом (тикет #10).
     """
     dll = Path(bin_dir) / 'comcntr.dll'
     if not dll.is_file():
@@ -144,6 +146,79 @@ def _register_bin(bin_dir: str) -> str:
                     'regsvr32 /n /i:"%s" "%s"' % (bin_dir, r.returncode, bin_dir, dll))
         _registered[bin_dir.lower()] = True
     return ''
+
+
+_CLSID = '{181E893D-73A4-4722-B61D-D604B3D67D47}'
+
+
+@contextlib.contextmanager
+def temp_comcntr(bin_dir: str):
+    """Временная HKCU-регистрация comcntr.dll из bin_dir на время блока (тикет #10).
+
+    HKCU-ключ CLSID перекрывает HKLM в merge-view HKCR, поэтому Dispatch грузит
+    именно эту DLL — глобальную регистрацию не трогаем и не отравляем:
+    в finally ключ удаляется. Зависимости comcntr.dll резолвим из каталога
+    платформы (SetDllDirectoryW + add_dll_directory).
+
+    Грабли (проверены): пути реестра ТОЛЬКО с обратными слэшами; SetValueEx
+    принимает ОТКРЫТЫЙ хэндл ключа. Поднимает RuntimeError, если comcntr.dll
+    в каталоге нет или ключ не создался.
+    """
+    dll = Path(bin_dir) / 'comcntr.dll'
+    if not dll.is_file():
+        raise RuntimeError('в %s нет comcntr.dll' % bin_dir)
+    sub_inproc = 'Software\\Classes\\CLSID\\%s\\InprocServer32' % _CLSID
+    sub_clsid = 'Software\\Classes\\CLSID\\%s' % _CLSID
+    import winreg
+    with _lock:                                   # ключ один на процесс
+        had_inproc = True
+        try:
+            winreg.QueryValue(winreg.HKEY_CURRENT_USER, sub_inproc)
+        except OSError:
+            had_inproc = False
+        had_clsid = True
+        try:
+            winreg.OpenKey(winreg.HKEY_CURRENT_USER, sub_clsid)
+        except OSError:
+            had_clsid = False
+        k = winreg.CreateKey(winreg.HKEY_CURRENT_USER, sub_inproc)
+        try:
+            winreg.SetValueEx(k, None, 0, winreg.REG_SZ, str(dll))
+            winreg.SetValueEx(k, 'ThreadingModel', 0, winreg.REG_SZ, 'Both')
+        finally:
+            k.Close()
+    dirs = []
+    try:
+        try:
+            import ctypes
+            ctypes.windll.kernel32.SetDllDirectoryW(str(bin_dir))
+        except Exception:                          # noqa: BLE001
+            pass
+        if hasattr(os, 'add_dll_directory'):
+            dirs.append(os.add_dll_directory(bin_dir))
+        yield
+    finally:
+        for d in dirs:
+            try:
+                d.close()
+            except Exception:                      # noqa: BLE001
+                pass
+        try:
+            import ctypes
+            ctypes.windll.kernel32.SetDllDirectoryW(None)
+        except Exception:                          # noqa: BLE001
+            pass
+        if not had_inproc:
+            try:
+                winreg.DeleteKey(winreg.HKEY_CURRENT_USER, sub_inproc)
+            except OSError:
+                pass
+        if not had_clsid:
+            try:
+                winreg.DeleteKey(winreg.HKEY_CURRENT_USER, sub_clsid)
+            except OSError:
+                pass
+
 
 
 def ensure_connector(exe: str) -> str:
@@ -316,38 +391,43 @@ def probe(connect: str, user: str = '', pwd: str = '', exe: str = '',
         pythoncom.CoInitialize()                   # COM в рабочем потоке (не главном) надо поднять
     except Exception:                              # noqa: BLE001
         pythoncom = None                           # type: ignore[assignment]
+    # 8.5.x: comcntr.dll исключён из состава платформы — COM-пути нет вовсе,
+    # честный отказ вместо падения на версии/регистрации (тикет #10)
+    if exe and _version_of(exe).startswith('8.5'):
+        return {'ok': False, 'com_unavailable': True, 'stage': 'no_connector',
+                'error': 'COM недоступен для платформ 8.5.x (comcntr.dll исключён из '
+                         'состава). Используй TestPilot / веб-клиент.'}
     use_exe = pick_connector_exe(exe, base_version) or exe
-    err = ensure_connector(use_exe)
-    if err:
-        return {'ok': False, 'error': err, 'stage': 'register'}
+    if not has_connector(use_exe):
+        return {'ok': False, 'error': 'не найдена платформа с comcntr.dll '
+                '(искали от %s)' % (use_exe or exe), 'stage': 'register'}
     try:
         import win32com.client.dynamic as dyn
     except Exception as e:                         # noqa: BLE001
         return {'ok': False, 'error': 'нет pywin32 (win32com): %s' % e, 'stage': 'import'}
     out: dict = {'ok': False, 'platform': exe, 'com_platform': use_exe, 'connect_user': user}
     cs = _conn_string(connect, user, pwd)
-    prog = _dispatching() or 'V83.COMConnector'
     conn = None
     try:
-        conn = dyn.Dispatch(prog).Connect(cs)
+        with temp_comcntr(_bin_of(use_exe)):
+            conn = dyn.Dispatch('V83.COMConnector').Connect(cs)
     except Exception as e:                         # noqa: BLE001
         msg = str(e)
         # файловая база с активными сеансами: «...используйте 8.3.27.1688» —
-        # перерегистрируем comcntr.dll именно названной версии и подключаемся снова
+        # подключаемся comcntr.dll именно названной версии и пробуем снова
         m = _ACTIVE_SESS_RE.search(msg)
         if m:
             want_v = m.group(1)
             exe_fix = _find_platform_by_version(want_v)
             if exe_fix and _version_of(exe_fix) != _version_of(use_exe):
-                err2 = ensure_connector(exe_fix)
-                if not err2:
-                    try:
-                        conn = dyn.Dispatch(prog).Connect(cs)
-                        use_exe = exe_fix
-                        out['com_platform'] = use_exe
-                        out['version_fixed'] = want_v
-                    except Exception as e2:        # noqa: BLE001
-                        msg = str(e2)
+                try:
+                    with temp_comcntr(_bin_of(exe_fix)):
+                        conn = dyn.Dispatch('V83.COMConnector').Connect(cs)
+                    use_exe = exe_fix
+                    out['com_platform'] = use_exe
+                    out['version_fixed'] = want_v
+                except Exception as e2:            # noqa: BLE001
+                    msg = str(e2)
         if conn is None:
             hint = ''
             low = msg.lower()
@@ -522,20 +602,15 @@ def _detect_server_version_sync(connect: str, user: str = '', pwd: str = '', exe
         exe_cand = platforms[idx]
         idx += 1
         bin_dir = _bin_of(exe_cand)
-        err = _register_bin(bin_dir)
-        if err:
-            out['tried'].append({'platform': exe_cand, 'error': err})
-            continue
-        prog = _dispatching() or 'V83.COMConnector'
         try:
-            conn = dyn.Dispatch(prog).Connect(cs)
-            try:
-                conn = None
-            except Exception:                      # noqa: BLE001
-                pass
+            with temp_comcntr(bin_dir):
+                conn = dyn.Dispatch('V83.COMConnector').Connect(cs)
             out.update({'ok': True, 'client_version': _version_of(exe_cand),
                         'server_version': _version_of(exe_cand), 'platform': exe_cand})
             return out
+        except RuntimeError as e:                  # нет comcntr.dll / ключ не создался
+            out['tried'].append({'platform': exe_cand, 'error': str(e)[:200]})
+            continue
         except Exception as e:                     # noqa: BLE001
             msg = str(e)
             cl, srv = _parse_version_mismatch(msg)
