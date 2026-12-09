@@ -1433,6 +1433,26 @@ def t_cominfo(a: dict) -> dict:
     return _text(res)
 
 
+def t_journal(a: dict) -> dict:
+    """Выгрузка журнала регистрации базы за период (через OneScript + COM)."""
+    from core import journal
+    st = _state()
+    b = _resolve(st, str(a.get('base') or ''))
+    user = str(a.get('user') or b.get('user') or '').strip()
+    pwd = a.get('pwd')
+    if pwd is None:
+        pwd = b.get('pwd') or ''
+    res = journal.dump(b.get('connect') or '', b.get('exe') or '', user, str(pwd),
+                       date_from=str(a.get('date_from') or ''),
+                       date_to=str(a.get('date_to') or ''),
+                       limit=int(a.get('limit') or 200),
+                       tip=int(a.get('tip') or 1),
+                       timeout=int(a.get('timeout') or 600),
+                       base_version=b.get('version') or '')
+    res['base'] = b['name']
+    return _text(res)
+
+
 def t_set_storage(a: dict) -> dict:
     """Задать/снять хранилище конфигурации у базы (ключи конфигуратора)."""
     st = _state()
@@ -2412,6 +2432,17 @@ TOOLS = [
      '(можно save=true — сохранить).',
      {'base': {'type': 'string'}, 'user': {'type': 'string'}, 'pwd': {'type': 'string'},
       'save': {'type': 'boolean'}, 'timeout': {'type': 'number'}}, t_cominfo),
+    ('journal_reg_dump', 'Выгрузка журнала регистрации базы за период без открытия клиента: '
+     'OneScript (.os) + V83.COMConnector (COM-движок без багов pywin32 на датах и русских '
+     'методах), comcntr.dll подбирается под платформу базы (временная HKCU-регистрация). '
+     'Возвращает records (дата, уровень, имя приложения, представление события...) '
+     'первые limit записей по возрастанию даты, полный XML — в file. tip=1 представления, '
+     '0 — сырые данные. Активные сеансы другой версии платформы — авто-переподключение под '
+     'названную версию. Рекомендуется async: true на длинных периодах.',
+     {'base': {'type': 'string'}, 'date_from': {'type': 'string', 'description': 'YYYY-MM-DD или YYYYMMDDHHMMSS'},
+      'date_to': {'type': 'string'}, 'limit': {'type': 'number'},
+      'tip': {'type': 'number'}, 'user': {'type': 'string'}, 'pwd': {'type': 'string'},
+      'timeout': {'type': 'number'}}, t_journal),
     ('set_storage', 'Задать хранилище конфигурации у базы (ключи конфигуратора '
      '/ConfigurationRepositoryF/-N/-P): dir вида tcp://host:2543/имя_хранилища или \\\\сервер\\папка, '
      'user, pwd (пустая строка — без пароля). clear=true — снять хранилище. '
