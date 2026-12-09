@@ -80,10 +80,12 @@ def dump(connect: str, exe: str = '', user: str = '', pwd: str = '',
          tip: int = 1, timeout: int = 600, base_version: str = '') -> dict:
     """Выгрузить ЖР за период. Возвращает записи (первые limit, по возрастанию даты)."""
     from core import com
-    if exe and com._version_of(exe).startswith('8.5'):
+    # 8.5-формат базы — честный отказ; база 8.3-формата с 8.5-клиентом
+    # (EDT закрепил 1cv8c 8.5) идёт в 8.3-фолбэк + ретрай версии
+    if (base_version or '').startswith('8.5'):
         return {'ok': False, 'com_unavailable': True,
-                'error': 'COM недоступен для платформ 8.5.x (comcntr.dll — заглушка '
-                         'без V83.COMConnector). Используй TestPilot / веб-клиент.'}
+                'error': 'COM недоступен для баз 8.5-формата (comcntr.dll исключён из '
+                         'состава 8.5). Используй TestPilot / веб-клиент.'}
     use_exe = com.pick_connector_exe(exe, base_version) or exe
     if not use_exe or not com.has_connector(use_exe):
         return {'ok': False, 'error': 'не найдена платформа с comcntr.dll '
@@ -123,6 +125,10 @@ def dump(connect: str, exe: str = '', user: str = '', pwd: str = '',
             last_err = (status or {}).get('error') or 'нет status-файла oscript'
             m = _V_RE.search(last_err)
             if m and 'активные сеансы' in last_err.lower():
+                if m.group(0).startswith('8.5'):
+                    return {'ok': False, 'com_unavailable': True,
+                            'error': 'COM недоступен: база 8.5-формата требует comcntr '
+                                     '8.5 (его нет в составе). Используй TestPilot.'}
                 exe_fix = com._find_platform_by_version(m.group(0))
                 if exe_fix and com._version_of(exe_fix) != com._version_of(use_exe):
                     use_exe = exe_fix

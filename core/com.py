@@ -70,17 +70,30 @@ def _version_of(path: str) -> str:
 
 
 def has_connector(exe: str) -> bool:
+    """comcntr.dll есть И РАБОЧИЙ. У 8.5.x comcntr.dll — заглушка без
+    V83.COMConnector (CoCreateInstance → REGDB_E_CLASSNOTREG, проверено на
+    8.5.1.1529/999 и отсутствием файла в 8.5.1.1070+/8.5.4) — считаем «нет».
+    База 8.3-формата с закреплённым 8.5-клиентом от этого не страдает:
+    pick_connector_exe уходит в 8.3-фолбэк, версия уточняется ретраем."""
+    if exe and _version_of(exe).startswith('8.5'):
+        return False
     return bool(exe) and (Path(_bin_of(exe)) / 'comcntr.dll').is_file()
 
 
 def _available_connectors(roots) -> list[tuple[str, str]]:
-    """[(версия, путь к 1cv8.exe)] всех платформ с comcntr.dll в корнях roots."""
+    """[(версия, путь к 1cv8.exe)] всех платформ с РАБОЧИМ comcntr в корнях roots.
+
+    8.5.x отсекается: у старых 8.5.1 comcntr.dll есть, но это заглушка без
+    V83.COMConnector (см. has_connector), у новых файла нет вовсе.
+    """
     cands = []
     for root in roots:
         base = Path(root)
         if not base.is_dir():
             continue
         for d in base.iterdir():
+            if d.name.startswith('8.5'):
+                continue
             if not (d / 'bin' / 'comcntr.dll').is_file():
                 continue
             cands.append((d.name, str(d / 'bin' / '1cv8.exe')))
@@ -391,12 +404,13 @@ def probe(connect: str, user: str = '', pwd: str = '', exe: str = '',
         pythoncom.CoInitialize()                   # COM в рабочем потоке (не главном) надо поднять
     except Exception:                              # noqa: BLE001
         pythoncom = None                           # type: ignore[assignment]
-    # 8.5.x: comcntr.dll исключён из состава платформы — COM-пути нет вовсе,
-    # честный отказ вместо падения на версии/регистрации (тикет #10)
-    if exe and _version_of(exe).startswith('8.5'):
+    # 8.5.x: comcntr.dll — заглушка без V83.COMConnector (тикет #10).
+    # Предотказ только для баз 8.5-формата; база 8.3-формата с закреплённым
+    # 8.5-клиентом идёт в 8.3-фолбэк (has_connector(8.5)=False) + ретрай версии.
+    if (base_version or '').startswith('8.5'):
         return {'ok': False, 'com_unavailable': True, 'stage': 'no_connector',
-                'error': 'COM недоступен для платформ 8.5.x (comcntr.dll исключён из '
-                         'состава). Используй TestPilot / веб-клиент.'}
+                'error': 'COM недоступен для баз 8.5-формата (comcntr.dll исключён из '
+                         'состава 8.5). Используй TestPilot / веб-клиент.'}
     use_exe = pick_connector_exe(exe, base_version) or exe
     if not has_connector(use_exe):
         return {'ok': False, 'error': 'не найдена платформа с comcntr.dll '
@@ -429,6 +443,11 @@ def probe(connect: str, user: str = '', pwd: str = '', exe: str = '',
                 except Exception as e2:            # noqa: BLE001
                     msg = str(e2)
         if conn is None:
+            # коннектор требуется 8.5.x — там его нет (заглушка), честный отказ
+            if m and m.group(1).startswith('8.5'):
+                return {'ok': False, 'com_unavailable': True, 'stage': 'no_connector',
+                        'error': 'COM недоступен: база 8.5-формата требует comcntr 8.5 '
+                                 '(его нет в составе). Используй TestPilot / веб-клиент.'}
             hint = ''
             low = msg.lower()
             if 'идентификация' in low or 'пароль' in low or 'user' in low:
