@@ -222,6 +222,67 @@ def foreground_pid() -> int:
     return int(p.value)
 
 
+# ---------------- тикет #13: ожидание файла /Out при живом процессе ----------------
+# Паттерн vanessa-runner СервисПроцессов.ОжидатьФайла: ждать появления файла
+# (обычно /Out-лога), но параллельно проверять, жив ли процесс; результат различает
+# «файл готов» / «процесс умер, лога не будет» / «всё ещё работает».
+
+STILL_ACTIVE = 259
+
+
+def alive(pid: int) -> bool:
+    """Жив ли процесс с этим PID (exit code STILL_ACTIVE или есть в снапшоте).
+
+    OpenProcess с QUERY_LIMITED может отказать защищённому процессу (0 != мёртв) —
+    тогда сверяемся со снапшотом процессов.
+    """
+    if not pid or pid < 0:
+        return False
+    h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if h:
+        try:
+            code = wt.DWORD()
+            if k32.GetExitCodeProcess(h, ctypes.byref(code)):
+                return code.value == STILL_ACTIVE
+            return False
+        finally:
+            k32.CloseHandle(h)
+    return any(p == pid for p, _ in _processes())
+
+
+def wait_file(pid: int, path: str, timeout_s: float = 30.0, step_s: float = 0.2) -> dict:
+    """Ждать появления непустого файла, пока процесс жив.
+
+    Возвращает {status: ready|dead|timeout, path, waited}:
+      ready   — файл появился (есть что читать);
+      dead    — процесс завершился, файла нет (лога не будет — диагностика «умер»);
+      timeout — процесс жив, но файла нет за timeout_s.
+    Для синхронного run_batch это уже даёт subprocess.run (exit code vs
+    TimeoutExpired); wait_file — для откреплённых процессов (launcher.launch)
+    и будущих ibcmd/ibsrv-операций (#11).
+    """
+    import time
+    from pathlib import Path
+    p = Path(path)
+    t0 = time.monotonic()
+    end = t0 + max(0.0, timeout_s)
+    while True:
+        try:
+            if p.exists() and p.stat().st_size > 0:
+                return {'status': 'ready', 'path': str(p),
+                        'waited': round(time.monotonic() - t0, 2)}
+        except OSError:
+            pass                       # файл пишется — размер недоступен на миг
+        if not alive(pid):
+            return {'status': 'dead', 'path': str(p),
+                    'waited': round(time.monotonic() - t0, 2)}
+        if time.monotonic() >= end:
+            return {'status': 'timeout', 'path': str(p), 'pid': pid,
+                    'waited': round(time.monotonic() - t0, 2)}
+        time.sleep(max(0.02, step_s))
+
+
+
 # заголовки «ещё грузится» — фокус им отдавать рано
 SPLASH_TITLES = ('Загрузка конфигурационной информации', 'Запуск 1С:Предприятия')
 
