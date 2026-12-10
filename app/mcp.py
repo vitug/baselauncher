@@ -825,28 +825,82 @@ _WRITE_KEYS = ('loadconfigfromfiles', 'updatedbcfg', 'updatecfg', 'configurerepo
                'configurerepositorybindcfg')
 
 
-_BACKUP_KEEP = 5    # сколько последних снимков на базу хранить в data/backups (ротация)
+_BACKUP_KEEP = 5     # сколько последних снимков на базу хранить (default, переопределяется config backup_keep)
+_BACKUP_MAX_GB = 10  # бюджет места на снимки одной базы (default, config backup_max_gb; 0 = без лимита)
 
 
-def _prune_backups(base_name: str, keep: int = _BACKUP_KEEP) -> list[str]:
-    """Удалить старые снимки data/backups/<база>/<ts>, оставив последние `keep`.
+def _backup_settings(keep=None, max_gb=None) -> tuple:
+    """Настройки ротации: явные аргументы > config.json (backup_keep/backup_max_gb) > дефолты."""
+    try:
+        cfg = config.load()
+    except Exception:
+        cfg = {}
+    if keep is None:
+        keep = cfg.get('backup_keep', _BACKUP_KEEP)
+    if max_gb is None:
+        max_gb = cfg.get('backup_max_gb', _BACKUP_MAX_GB)
+    try:
+        keep = int(keep)
+    except (TypeError, ValueError):
+        keep = _BACKUP_KEEP
+    try:
+        max_gb = float(max_gb or 0)
+    except (TypeError, ValueError):
+        max_gb = 0.0
+    return max(keep, 1), max_gb
 
+
+def _dir_size(d: Path) -> int:
+    return sum(f.stat().st_size for f in d.rglob('*') if f.is_file())
+
+
+def _prune_backups(base_name: str, keep=None, max_gb=None) -> list[str]:
+    """Удалить старые снимки data/backups/<база>/<ts>.
+
+    Критерии: (1) последних `keep` всегда остаются; (2) сверх этого — пока
+    суммарный размер не влезает в `max_gb` ГБ (0 = без лимита места).
     Снимок перед пишущей операцией может быть гигабайтным (1Cv8.1CD 4.9 ГБ у
     bed1916_autosign_edt), и без ротации data/backups распух до 29 ГБ за сутки
-    регулярных заливок. Возвращает список удалённых каталогов (для note).
+    регулярных заливок (тикет #22). Возвращает список удалённых каталогов.
     """
     import shutil
     safe = ''.join(ch if ch.isalnum() or ch in '._-' else '_' for ch in base_name)[:60]
     root = Path('data/backups') / safe
     if not root.is_dir():
         return []
+    keep, max_gb = _backup_settings(keep, max_gb)
     snaps = sorted((d for d in root.iterdir() if d.is_dir()),
                    key=lambda d: d.name, reverse=True)   # имя = ts, лексикографично
+    budget = int(max_gb * (1 << 30)) if max_gb > 0 else 0
     removed = []
-    for d in snaps[keep:]:
+    # 1) count-лимит: всё старше последних `keep` — в сторону
+    kept, old = snaps[:keep], snaps[keep:]
+    for d in old:
         shutil.rmtree(d, ignore_errors=True)
         removed.append(str(d))
+    # 2) size-лимит: если оставшиеся не влезают в бюджет — жертвуем самыми старыми
+    if budget and kept:
+        sizes = {d: _dir_size(d) for d in kept}
+        total = sum(sizes.values())
+        for d in sorted(kept, key=lambda x: x.name):          # oldest first
+            if total <= budget:
+                break
+            shutil.rmtree(d, ignore_errors=True)
+            removed.append(str(d))
+            total -= sizes[d]
     return removed
+
+
+def prune_all_backups() -> list[str]:
+    """Профилактическая ротация по всем базам (при старте сервера, тикет #22)."""
+    out = []
+    root = Path('data/backups')
+    if not root.is_dir():
+        return out
+    for d in root.iterdir():
+        if d.is_dir():
+            out += _prune_backups(d.name)
+    return out
 
 
 def _snapshot_1cd(b: dict, keys: list, backup_arg) -> tuple[str, str]:
@@ -874,17 +928,41 @@ def _snapshot_1cd(b: dict, keys: list, backup_arg) -> tuple[str, str]:
         return '', 'база серверная/веб или 1Cv8.1CD не найден — бэкап не делался'
     ts = time.strftime('%Y%m%d_%H%M%S')
     safe = ''.join(ch if ch.isalnum() or ch in '._-' else '_' for ch in b['name'])[:60]
-    dst = Path('data/backups') / safe / ts
+    root = Path('data/backups') / safe
+    dst = root / ts
     dst.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(one_cd, dst / '1Cv8.1CD')
+    # дедуп (тикет #22): если 1Cv8.1CD не менялся с прошлого снимка (size+mtime
+    # из meta.json совпадают) — hardlink вместо 4.9-ГБ copy2: ноль IO на диск
+    st_src = one_cd.stat()
+    prev_dirs = sorted((d for d in root.iterdir() if d.is_dir() and d != dst),
+                       key=lambda d: d.name, reverse=True)
+    linked = False
+    if prev_dirs:
+        try:
+            meta = json.loads((prev_dirs[0] / 'meta.json').read_text(encoding='utf-8'))
+            if (meta.get('size') == st_src.st_size
+                    and meta.get('mtime_ns') == st_src.st_mtime_ns):
+                os.link(prev_dirs[0] / '1Cv8.1CD', dst / '1Cv8.1CD')
+                linked = True
+        except (OSError, ValueError, json.JSONDecodeError):
+            linked = False
+    if not linked:
+        shutil.copy2(one_cd, dst / '1Cv8.1CD')
+    (dst / 'meta.json').write_text(json.dumps(
+        {'size': st_src.st_size, 'mtime_ns': st_src.st_mtime_ns, 'linked': linked}),
+        encoding='utf-8')
     for cfl in Path(bpath).glob('1Cv8*.cfl'):
         shutil.copy2(cfl, dst / cfl.name)
     if (dst / '1Cv8.1CD').stat().st_size != one_cd.stat().st_size:
         raise _StopRun('бэкап не сошёлся по размеру — операция не запускалась: %s' % dst)
-    # ротация: старые снимки сверх _BACKUP_KEEP — в сторону (диск не резиновый)
+    # ротация: старые снимки сверх backup_keep/backup_max_gb — в сторону
     pruned = _prune_backups(b['name'])
-    note = ('ротация: удалено старых снимков %d' % len(pruned)) if pruned else ''
-    return str(dst), note
+    note = []
+    if linked:
+        note.append('1Cv8.1CD не менялся — снимок через hardlink (без копирования)')
+    if pruned:
+        note.append('ротация: удалено старых снимков %d' % len(pruned))
+    return str(dst), '; '.join(note)
 
 
 class _StopRun(Exception):

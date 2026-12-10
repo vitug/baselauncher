@@ -35,5 +35,7 @@
       "extra_keys": "",
       "storage": {}
     }
-  }
+  },
+  "backup_keep": 5,
+  "backup_max_gb": 10
 }

@@ -48,6 +48,15 @@ if __name__ == '__main__':
     # Останавливать сервер — POST /api/shutdown (иначе остаётся воркер-ребёнок).
     # reload по умолчанию ВЫКЛ (стабильнее); для разработки: BL_RELOAD=1.
     _port = int(os.environ.get('BL_PORT', '8797'))
+    # профилактическая ротация бэкапов при старте (тикет #22): мусор сверх
+    # backup_keep/backup_max_gb с прошлых запусков вычищаем сразу, не ждя записи
+    try:
+        from app import mcp as _mcp
+        _pruned = _mcp.prune_all_backups()
+        if _pruned:
+            print('startup prune: удалено старых снимков %d' % len(_pruned))
+    except Exception as e:                                       # noqa: BLE001
+        print('startup prune: пропущен (%s)' % e)
     if '--wait-down' in sys.argv:                      # exe-сборка: рестарт самим собой,
         import socket, time                             # ждём освобождения порта старым процессом
         for _ in range(600):
