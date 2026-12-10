@@ -827,6 +827,7 @@ _WRITE_KEYS = ('loadconfigfromfiles', 'updatedbcfg', 'updatecfg', 'configurerepo
 
 _BACKUP_KEEP = 5     # сколько последних снимков на базу хранить (default, переопределяется config backup_keep)
 _BACKUP_MAX_GB = 10  # бюджет места на снимки одной базы (default, config backup_max_gb; 0 = без лимита)
+_BACKUP_FRESH_MIN = 30  # не делать новый снимок, если предыдущий моложе N минут (config backup_fresh_min; 0 = всегда делать)
 
 
 def _backup_settings(keep=None, max_gb=None) -> tuple:
@@ -848,6 +849,19 @@ def _backup_settings(keep=None, max_gb=None) -> tuple:
     except (TypeError, ValueError):
         max_gb = 0.0
     return max(keep, 1), max_gb
+
+
+def _backup_fresh_min() -> int:
+    """Сколько минут снимок считается «свежим» (повторный не делается)."""
+    try:
+        cfg = config.load()
+    except Exception:
+        cfg = {}
+    try:
+        v = int(cfg.get('backup_fresh_min', _BACKUP_FRESH_MIN))
+    except (TypeError, ValueError):
+        v = _BACKUP_FRESH_MIN
+    return max(v, 0)
 
 
 def _dir_size(d: Path) -> int:
@@ -930,12 +944,25 @@ def _snapshot_1cd(b: dict, keys: list, backup_arg) -> tuple[str, str]:
     safe = ''.join(ch if ch.isalnum() or ch in '._-' else '_' for ch in b['name'])[:60]
     root = Path('data/backups') / safe
     dst = root / ts
-    dst.mkdir(parents=True, exist_ok=True)
     # дедуп (тикет #22): если 1Cv8.1CD не менялся с прошлого снимка (size+mtime
     # из meta.json совпадают) — hardlink вместо 4.9-ГБ copy2: ноль IO на диск
     st_src = one_cd.stat()
     prev_dirs = sorted((d for d in root.iterdir() if d.is_dir() and d != dst),
                        key=lambda d: d.name, reverse=True)
+    # «свежий» снимок (тикет #22): при серии пишущих операций подряд (воркеры
+    # канбана льют конфиг каждые несколько минут) новый снимок не делается, пока
+    # предыдущий моложе backup_fresh_min минут — один снимок на серию, а не 4.9 ГБ на каждый вызов
+    fresh_min = _backup_fresh_min()
+    if fresh_min and prev_dirs:
+        try:
+            prev_ts = time.mktime(time.strptime(prev_dirs[0].name, '%Y%m%d_%H%M%S'))
+            age_min = (time.time() - prev_ts) / 60
+            if age_min < fresh_min:
+                return str(prev_dirs[0]), ('свежий снимок %s (%.0f мин назад) — '
+                                           'повторный не делался' % (prev_dirs[0].name, age_min))
+        except ValueError:
+            pass
+    dst.mkdir(parents=True, exist_ok=True)
     linked = False
     if prev_dirs:
         try:
