@@ -825,6 +825,30 @@ _WRITE_KEYS = ('loadconfigfromfiles', 'updatedbcfg', 'updatecfg', 'configurerepo
                'configurerepositorybindcfg')
 
 
+_BACKUP_KEEP = 5    # сколько последних снимков на базу хранить в data/backups (ротация)
+
+
+def _prune_backups(base_name: str, keep: int = _BACKUP_KEEP) -> list[str]:
+    """Удалить старые снимки data/backups/<база>/<ts>, оставив последние `keep`.
+
+    Снимок перед пишущей операцией может быть гигабайтным (1Cv8.1CD 4.9 ГБ у
+    bed1916_autosign_edt), и без ротации data/backups распух до 29 ГБ за сутки
+    регулярных заливок. Возвращает список удалённых каталогов (для note).
+    """
+    import shutil
+    safe = ''.join(ch if ch.isalnum() or ch in '._-' else '_' for ch in base_name)[:60]
+    root = Path('data/backups') / safe
+    if not root.is_dir():
+        return []
+    snaps = sorted((d for d in root.iterdir() if d.is_dir()),
+                   key=lambda d: d.name, reverse=True)   # имя = ts, лексикографично
+    removed = []
+    for d in snaps[keep:]:
+        shutil.rmtree(d, ignore_errors=True)
+        removed.append(str(d))
+    return removed
+
+
 def _snapshot_1cd(b: dict, keys: list, backup_arg) -> tuple[str, str]:
     """Копия 1Cv8.1CD (+*.cfl) в data/backups/<база>/<ts>/ перед пишущей операцией.
 
@@ -857,7 +881,10 @@ def _snapshot_1cd(b: dict, keys: list, backup_arg) -> tuple[str, str]:
         shutil.copy2(cfl, dst / cfl.name)
     if (dst / '1Cv8.1CD').stat().st_size != one_cd.stat().st_size:
         raise _StopRun('бэкап не сошёлся по размеру — операция не запускалась: %s' % dst)
-    return str(dst), ''
+    # ротация: старые снимки сверх _BACKUP_KEEP — в сторону (диск не резиновый)
+    pruned = _prune_backups(b['name'])
+    note = ('ротация: удалено старых снимков %d' % len(pruned)) if pruned else ''
+    return str(dst), note
 
 
 class _StopRun(Exception):
