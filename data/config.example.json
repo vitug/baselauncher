@@ -37,5 +37,6 @@
     }
   },
   "backup_keep": 5,
-  "backup_max_gb": 10
+  "backup_max_gb": 10,
+  "backup_fresh_min": 30
 }

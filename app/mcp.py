@@ -947,8 +947,11 @@ def _snapshot_1cd(b: dict, keys: list, backup_arg) -> tuple[str, str]:
     # дедуп (тикет #22): если 1Cv8.1CD не менялся с прошлого снимка (size+mtime
     # из meta.json совпадают) — hardlink вместо 4.9-ГБ copy2: ноль IO на диск
     st_src = one_cd.stat()
-    prev_dirs = sorted((d for d in root.iterdir() if d.is_dir() and d != dst),
-                       key=lambda d: d.name, reverse=True)
+    # root может ещё не существовать (первый снимок базы) — iterdir без каталога
+    # падал FileNotFoundError (баг 18085fb: mkdir перенесли ПОСЛЕ этой проверки)
+    prev_dirs = (sorted((d for d in root.iterdir() if d.is_dir() and d != dst),
+                        key=lambda d: d.name, reverse=True)
+                 if root.is_dir() else [])
     # «свежий» снимок (тикет #22): при серии пишущих операций подряд (воркеры
     # канбана льют конфиг каждые несколько минут) новый снимок не делается, пока
     # предыдущий моложе backup_fresh_min минут — один снимок на серию, а не 4.9 ГБ на каждый вызов

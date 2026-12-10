@@ -127,3 +127,51 @@ def test_prune_all_backups(tmp_path, monkeypatch):
     for name in ('b1', 'b2'):
         left = sorted(d.name for d in (tmp_path / 'data' / 'backups' / name).iterdir())
         assert len(left) == 5
+
+
+def test_backup_fresh_min_skip(tmp_path, monkeypatch):
+    """Свежий снимок (< backup_fresh_min) — повторный не делается (18085fb)."""
+    monkeypatch.chdir(tmp_path)
+    base = tmp_path / 'base'
+    base.mkdir()
+    one_cd = base / '1Cv8.1CD'
+    one_cd.write_bytes(b'z' * 4096)
+    b = {'name': 'fresh_base', 'path': str(base), 'running_pids': {}}
+    _n = [0]
+    monkeypatch.setattr(mcp.time, 'strftime',
+                        lambda fmt, tup=None: '20260101_0%d0000' % (_n.__setitem__(0, _n[0] + 1) or _n[0]))
+    # «сейчас» = чуть позже 01-го снимка (20260101_010000), свежесть 30 мин
+    monkeypatch.setattr(mcp.time, 'time', lambda: 1767218460.0)   # снимок 01:00 + 1 мин
+
+    d1, note1 = mcp._snapshot_1cd(b, ['/UpdateDBCfg'], None)
+    assert note1 == ''
+    d2, note2 = mcp._snapshot_1cd(b, ['/UpdateDBCfg'], None)
+    assert d2 == d1                                          # вернулся тот же каталог
+    assert 'повторный не делался' in note2
+    assert len(list((tmp_path / 'data' / 'backups' / 'fresh_base').iterdir())) == 1
+
+
+def test_backup_fresh_min_expired(tmp_path, monkeypatch):
+    """Прошло больше backup_fresh_min — делается новый снимок, а не возврат старого."""
+    monkeypatch.chdir(tmp_path)
+    base = tmp_path / 'base'
+    base.mkdir()
+    (base / '1Cv8.1CD').write_bytes(b'z' * 4096)
+    b = {'name': 'fresh2_base', 'path': str(base), 'running_pids': {}}
+    _n = [0]
+    monkeypatch.setattr(mcp.time, 'strftime',
+                        lambda fmt, tup=None: '20260101_0%d0000' % (_n.__setitem__(0, _n[0] + 1) or _n[0]))
+    monkeypatch.setattr(mcp.time, 'time', lambda: 1767220800.0)   # снимок 01:00 + 40 мин
+    d1, _ = mcp._snapshot_1cd(b, ['/UpdateDBCfg'], None)
+    d2, _ = mcp._snapshot_1cd(b, ['/UpdateDBCfg'], None)
+    assert d1 != d2
+    assert len(list((tmp_path / 'data' / 'backups' / 'fresh2_base').iterdir())) == 2
+
+
+def test_backup_fresh_min_config_off(tmp_path, monkeypatch):
+    """backup_fresh_min=0 в config — свежесть отключена, снимок делается всегда."""
+    import core.config as cc
+    monkeypatch.setattr(cc, 'CONFIG_PATH', tmp_path / 'config.json')
+    (tmp_path / 'config.json').write_text(
+        json.dumps({'bases': {}, 'backup_fresh_min': 0}), encoding='utf-8')
+    assert mcp._backup_fresh_min() == 0
