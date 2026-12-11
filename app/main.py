@@ -150,7 +150,12 @@ async def mcp_endpoint(req: Request):
         return JSONResponse({'jsonrpc': '2.0', 'id': None,
                              'error': {'code': -32700, 'message': 'Parse error'}},
                             status_code=400)
-    out = handle_http(body)
+    # ВАЖНО: handle_http синхронный и может блокировать на минуты (run_batch
+    # ждёт 1cv8 DESIGNER, дампы XML, git). Вызов его прямо в event loop замораживал
+    # ВЕСЬ сервер на время операции: трей «зависал», /api не отвечал, пока идёт
+    # заливка. Уводим в threadpool (инцидент 2026-12-11: 3 ч стоял в _communicate).
+    from starlette.concurrency import run_in_threadpool
+    out = await run_in_threadpool(handle_http, body)
     if out is None:                     # уведомление: ответа нет
         return Response(status_code=202)
     return JSONResponse(out)
