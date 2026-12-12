@@ -61,6 +61,33 @@ class HandleTests(unittest.TestCase):
         r = rpc('tools/call', {'name': 'no_such_tool', 'arguments': {}})
         self.assertEqual(r['result']['content'][0]['type'], 'text')
 
+    def test_tools_have_annotations(self):
+        # тикет #25: MCP ToolAnnotations у каждого инструмента
+        for t in rpc('tools/list')['result']['tools']:
+            ann = t.get('annotations')
+            self.assertIsInstance(ann, dict, t['name'])
+            for k in ('readOnlyHint', 'destructiveHint', 'idempotentHint', 'openWorldHint'):
+                self.assertIsInstance(ann[k], bool, '%s.%s' % (t['name'], k))
+        anns = {t['name']: t['annotations'] for t in rpc('tools/list')['result']['tools']}
+        self.assertTrue(anns['list_bases']['readOnlyHint'])
+        self.assertFalse(anns['delete_base']['readOnlyHint'])
+        self.assertTrue(anns['delete_base']['destructiveHint'])
+
+    def test_truncate_result_over_limit(self):
+        # тикет #25: CHARACTER_LIMIT — огромный текст обрезается с пометкой
+        res = mcp._text({'big': 'x' * (mcp.CHARACTER_LIMIT + 500)})
+        out = mcp._truncate_result(res)
+        txt = out['content'][0]['text']
+        self.assertGreater(len(txt), mcp.CHARACTER_LIMIT)
+        self.assertLess(len(txt), mcp.CHARACTER_LIMIT + 300)
+        self.assertIn('обрезан', txt)
+
+    def test_truncate_result_under_limit_untouched(self):
+        res = mcp._text({'ok': True})
+        txt = res['content'][0]['text']
+        mcp._truncate_result(res)
+        self.assertEqual(res['content'][0]['text'], txt)
+
 
 class ToolMapConsistencyTests(unittest.TestCase):
     """Схемы/REQUIRED согласованы с TOOLS; каждое REQUIRED-имя существует."""

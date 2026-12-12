@@ -31,7 +31,8 @@ def _post(payload: bytes, timeout: float = 600):
     c = http.client.HTTPConnection(host, port, timeout=timeout)
     c.request('POST', path, body=payload,
               headers={'Content-Type': 'application/json',
-                       'Accept': 'application/json'})
+                       # streamable HTTP (MCP): клиент обязан принимать оба типа
+                       'Accept': 'application/json, text/event-stream'})
     r = c.getresponse()
     body = r.read().decode('utf-8', 'replace')
     st, code = r.status, None

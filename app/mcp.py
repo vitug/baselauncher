@@ -28,6 +28,9 @@ SERVER_VERSION = '1.0.0'
 DEFAULT_PROTOCOL = '2025-06-18'
 SUPPORTED_PROTOCOLS = ('2025-06-18', '2025-03-26', '2024-11-05')
 
+# лимит ответа инструмента (символы текста content[0]): больше — обрезаем с пометкой
+CHARACTER_LIMIT = 25000
+
 
 # ---------------------------------------------------------------- утилиты
 def _text(obj) -> dict:
@@ -206,7 +209,13 @@ def t_list_bases(a: dict) -> dict:
             if q not in hay:
                 continue
         out.append(_brief(b))
-    return _text({'count': len(out), 'shown': min(len(out), limit), 'bases': out[:limit]})
+    has_more = len(out) > limit
+    return _text({'count': len(out), 'shown': min(len(out), limit),
+                  'has_more': has_more,
+                  'truncated': has_more,
+                  'truncation_message': ('показаны первые %d из %d — сузьте query/folder/family '
+                                         'или увеличьте limit' % (limit, len(out))) if has_more else '',
+                  'bases': out[:limit]})
 
 
 def t_get_base(a: dict) -> dict:
@@ -2695,6 +2704,30 @@ TOOLS = [
 
 TOOL_MAP = {name: (desc, schema, fn) for name, desc, schema, fn in TOOLS}
 
+# ── аннотации инструментов (MCP ToolAnnotations: подсказки клиентам о побочных
+#    эффектах). Read-only — ничего не меняют; состояние меняют остальные. ──
+READ_ONLY_TOOLS = {
+    'launcher_status', 'list_bases', 'get_base', 'dryrun', 'list_sessions',
+    'activate_session', 'list_platforms', 'list_storages', 'recent_launches',
+    'launch_params', 'list_subsystems', 'dump_changes', 'base_cominfo',
+    'base_users', 'com_credentials', 'job_status', 'job_list', 'detect_platform',
+}
+# деструктивные: удаление баз/папок, разблокировка с потерей правок, чистка кэша
+DESTRUCTIVE_TOOLS = {'delete_base', 'base_cache'}
+# идемпотентные записи: повтор с теми же аргументами — тот же эффект
+IDEMPOTENT_TOOLS = {'set_storage', 'set_credentials', 'set_platform', 'move_base',
+                    'add_folder', 'git_baseline'}
+
+
+def _tool_annotations(name: str) -> dict:
+    read_only = name in READ_ONLY_TOOLS
+    return {
+        'readOnlyHint': read_only,
+        'destructiveHint': (not read_only) and name in DESTRUCTIVE_TOOLS,
+        'idempotentHint': read_only or name in IDEMPOTENT_TOOLS,
+        'openWorldHint': False,      # всё локально: ibases.v8i, процессы, хранилища 1С
+    }
+
 REQUIRED = {
     'get_base': ['base'], 'launch_base': ['base'], 'run_processing': ['base', 'processing'],
     'run_batch': ['base', 'extra_keys'], 'update_base': ['base', 'cf'], 'dump_changes': ['base'], 'git_baseline': ['base'],
@@ -2712,8 +2745,26 @@ def tools_list() -> list:
         out.append({'name': name, 'description': desc,
                     'inputSchema': {'type': 'object', 'properties': schema,
                                     'additionalProperties': False,
-                                    'required': REQUIRED.get(name, [])}})
+                                    'required': REQUIRED.get(name, [])},
+                    'annotations': _tool_annotations(name)})
     return out
+
+
+def _truncate_result(res: dict) -> dict:
+    """Обрезка огромного текста результата с ясной пометкой (best practice MCP:
+    CHARACTER_LIMIT + truncation metadata). Внутренние цепочки (t_run_batch →
+    t_repository_connect и т.п.) читают результат ДО этой обрезки — не задето."""
+    try:
+        c = res['content'][0]
+        if c.get('type') == 'text' and len(c['text']) > CHARACTER_LIMIT:
+            cut = len(c['text']) - CHARACTER_LIMIT
+            c['text'] = (c['text'][:CHARACTER_LIMIT]
+                         + f'\n… [ответ обрезан: убрано ещё {cut} символов сверх '
+                           f'CHARACTER_LIMIT={CHARACTER_LIMIT}; сузьте запрос — '
+                           f'limit/фильтры/период]')
+    except (KeyError, IndexError, TypeError):
+        pass
+    return res
 
 
 def call_tool(name: str, args: dict) -> dict:
@@ -2747,7 +2798,7 @@ def call_tool(name: str, args: dict) -> dict:
             }, ensure_ascii=False) + '\n')
     except Exception:                                         # noqa: BLE001
         pass
-    return res
+    return _truncate_result(res)
 
 
 # ---------------------------------------------------------------- JSON-RPC
