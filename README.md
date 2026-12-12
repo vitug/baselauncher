@@ -28,6 +28,29 @@ FastAPI + uvicorn, фронтенд — один статический HTML-ф�
 - журнал аудита действий, MCP-сервер для ИИ-агентов, REST API;
 - сборка в один exe (PyInstaller, ~16 МБ) для запуска без Python.
 
+## CLI: утилита `bl` (тикет #24)
+
+Консольная обёртка над теми же инструментами, что MCP-сервер (`app/mcp.py`,
+`core/*`) — без JSON-RPC, для агентов и человека. Запуск из корня репо (или
+добавьте каталог репо в PATH):
+
+```bash
+cmd /c bl.cmd list-bases --query "ДО7"          # из cmd
+./bl.cmd get-base --base <guid>                 # из git-bash
+env -u PYTHONPATH -u PYTHONHOME -u VIRTUAL_ENV ./env/Scripts/python.exe cli.py launcher-status
+```
+
+Команды: `launcher-status`, `list-bases`, `get-base`, `launch-base`,
+`run-processing`, `run-batch`, `update-base`, `dump-changes`, `git-baseline`,
+`list-sessions`, `activate-session`, `list-platforms`, `list-storages`,
+`recent-launches`, `add-base`, `add-folder`, `delete-base`, `job-status`,
+`job-list`. Вывод человекочитаемый по умолчанию, `--json` — машинный.
+`run-batch` по умолчанию `--wait` (live-хвост `/Out`, полный лог, exit,
+seconds, cmd с маской секретов, backup_dir); `--async` — сразу job-id,
+дальше `bl job-status <id>`. Каждая команда пишется в `data/cli/cli.log`
+(дата, argv, маскированная cmd, результат, длительность). Подробности:
+`docs/cli.md`.
+
 ## Запуск
 
 ```bash
