@@ -306,7 +306,11 @@ def save(cfg: dict, touch: bool = True) -> dict:
             baks = sorted(DATA_DIR.glob('config.json.bak-auto-*'))
             if len(baks) >= 5:
                 baks[0].unlink()
-            CONFIG_PATH.replace(DATA_DIR / ('config.json.bak-auto-%s' %
+            # копия, а не replace: между бэкапом и tmp.replace() конфиг ОБЯЗАН
+            # существовать на диске — окно отсутствия config.json при параллельном
+            # load() уводило его в migrate() с потерей всех настроек (аудит neon)
+            import shutil
+            shutil.copy2(CONFIG_PATH, DATA_DIR / ('config.json.bak-auto-%s' %
                 datetime.datetime.now().strftime('%Y%m%d-%H%M%S')))
     except Exception:
         pass

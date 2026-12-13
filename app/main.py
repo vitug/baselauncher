@@ -26,6 +26,25 @@ PORT = int(__import__('os').environ.get('BL_PORT') or 8797)
 async def audit_middleware(request: Request, call_next):
     if request.method == 'GET' or request.url.path == '/mcp':
         return await call_next(request)     # чтение и MCP-поллинг — не действия пользователя
+    # CSRF-гард (аудит neon 13.12): чужая вкладка браузера может слать POST без
+    # preflight (text/plain). 1) чужой Origin → 403; 2) Sec-Fetch-Site: cross-site
+    # → 403; 3) POST без application/json → 415 (JSON принуждает preflight, который
+    # без CORS-заголовков не пройдёт). /api/shutdown exempt — boot.py зовёт его
+    # пустым POST без заголовков при рестарте сервера.
+    origin = (request.headers.get('origin') or '').strip()
+    if origin and not (origin.startswith('http://127.0.0.1')
+                       or origin.startswith('http://localhost')):
+        audit.log('%s %s CSRF' % (request.method, request.url.path), {'origin': origin})
+        return JSONResponse({'error': 'forbidden origin'}, status_code=403)
+    if request.headers.get('sec-fetch-site') == 'cross-site':
+        audit.log('%s %s CSRF' % (request.method, request.url.path), {})
+        return JSONResponse({'error': 'cross-site forbidden'}, status_code=403)
+    if request.url.path != '/api/shutdown':
+        ct = (request.headers.get('content-type') or '').lower()
+        if 'application/json' not in ct:
+            audit.log('%s %s CSRF' % (request.method, request.url.path),
+                      {'content-type': ct or '(none)'})
+            return JSONResponse({'error': 'application/json required'}, status_code=415)
     detail: dict = {}
     try:
         body = await request.body()

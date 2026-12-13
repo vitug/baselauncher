@@ -830,8 +830,8 @@ def t_run_batch(a: dict) -> dict:
 
 # ---------------- тикет #4: бэкап, привязка хранилища, создание базы, пайплайн ----------------
 
-_WRITE_KEYS = ('loadconfigfromfiles', 'updatedbcfg', 'updatecfg', 'configurerepositorycommit',
-               'configurerepositorybindcfg')
+_WRITE_KEYS = ('loadconfigfromfiles', 'updatedbcfg', 'updatecfg', 'configurationrepositorycommit',
+               'configurationrepositorybindcfg')
 
 
 _BACKUP_KEEP = 5     # сколько последних снимков на базу хранить (default, переопределяется config backup_keep)

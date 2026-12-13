@@ -24,7 +24,8 @@ except Exception:                      # noqa: BLE001  (на машине без
     _dyn = None                        # type: ignore[assignment]
 
 _registered: dict[str, bool] = {}
-_lock = threading.Lock()
+# RLock: temp_comcntr держит его через yield на весь срок COM-блока (аудит neon)
+_lock = threading.RLock()
 PROGIDS = ('V83.COMConnector', 'V85.COMConnector')
 ROOTS = (r'C:\Program Files\1cv8', r'C:\Program Files (x86)\1cv8',
          r'D:\storage1C\platforms')
@@ -183,7 +184,9 @@ def temp_comcntr(bin_dir: str):
     sub_inproc = 'Software\\Classes\\CLSID\\%s\\InprocServer32' % _CLSID
     sub_clsid = 'Software\\Classes\\CLSID\\%s' % _CLSID
     import winreg
-    with _lock:                                   # ключ один на процесс
+    # лок на ВЕСЬ срок блока (через yield): параллельные temp_comcntr успевали
+    # удалить HKCU-ключ друг другу между регистрацией и Dispatch (аудит neon)
+    with _lock:
         had_inproc = True
         try:
             winreg.QueryValue(winreg.HKEY_CURRENT_USER, sub_inproc)
@@ -200,37 +203,37 @@ def temp_comcntr(bin_dir: str):
             winreg.SetValueEx(k, 'ThreadingModel', 0, winreg.REG_SZ, 'Both')
         finally:
             k.Close()
-    dirs = []
-    try:
+        dirs = []
         try:
-            import ctypes
-            ctypes.windll.kernel32.SetDllDirectoryW(str(bin_dir))
-        except Exception:                          # noqa: BLE001
-            pass
-        if hasattr(os, 'add_dll_directory'):
-            dirs.append(os.add_dll_directory(bin_dir))
-        yield
-    finally:
-        for d in dirs:
             try:
-                d.close()
+                import ctypes
+                ctypes.windll.kernel32.SetDllDirectoryW(str(bin_dir))
             except Exception:                      # noqa: BLE001
                 pass
-        try:
-            import ctypes
-            ctypes.windll.kernel32.SetDllDirectoryW(None)
-        except Exception:                          # noqa: BLE001
-            pass
-        if not had_inproc:
+            if hasattr(os, 'add_dll_directory'):
+                dirs.append(os.add_dll_directory(bin_dir))
+            yield
+        finally:
+            for d in dirs:
+                try:
+                    d.close()
+                except Exception:                  # noqa: BLE001
+                    pass
             try:
-                winreg.DeleteKey(winreg.HKEY_CURRENT_USER, sub_inproc)
-            except OSError:
+                import ctypes
+                ctypes.windll.kernel32.SetDllDirectoryW(None)
+            except Exception:                      # noqa: BLE001
                 pass
-        if not had_clsid:
-            try:
-                winreg.DeleteKey(winreg.HKEY_CURRENT_USER, sub_clsid)
-            except OSError:
-                pass
+            if not had_inproc:
+                try:
+                    winreg.DeleteKey(winreg.HKEY_CURRENT_USER, sub_inproc)
+                except OSError:
+                    pass
+            if not had_clsid:
+                try:
+                    winreg.DeleteKey(winreg.HKEY_CURRENT_USER, sub_clsid)
+                except OSError:
+                    pass
 
 
 

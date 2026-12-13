@@ -93,7 +93,7 @@ def close_sessions(base: dict, timeout: float = 0, mode: str = '') -> dict:
     timeout = max(0.0, float(timeout or 0))
     soft_closed = []
     if timeout > 0:
-        victims = sessions_of(base)
+        victims = sessions_of(base, mode)
         for s in victims:
             pid = s.get('pid')
             if not pid:
@@ -113,7 +113,7 @@ def close_sessions(base: dict, timeout: float = 0, mode: str = '') -> dict:
     closed = soft_closed + killed
     return {'ok': not rest.get('failed'), 'soft_closed': soft_closed,
             'killed': rest.get('killed') or [], 'failed': rest.get('failed') or [],
-            'count': len(closed), 'left': len(sessions_of(base)),
+            'count': len(closed), 'left': len(sessions_of(base, mode)),
             'locked': False,
             'note': 'режим обслуживания не ставился — запуск из стартера разрешён'}
 

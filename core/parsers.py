@@ -38,6 +38,9 @@ def parse_v8i(path: Path = V8I_PATH) -> list[dict]:
 
 
 
+_CTRL_LETTER = {'\a': 'a', '\b': 'b', '\f': 'f', '\n': 'n', '\r': 'r', '\t': 't', '\v': 'v'}
+
+
 def sanitize_path(p: str) -> str:
     """Починить путь из битого Connect: вернуть буквы вместо управляющих символов,
     схлопнуть удвоенные обратные слэши (кроме UNC-префикса \\\\server)."""

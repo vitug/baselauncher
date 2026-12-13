@@ -19,3 +19,7 @@ env/
 # случайные дампы в корне (пойманы 2026-12-09: 1.1GB уехал в da14cb8)
 ToFiles
 Dump
+XML
+bl23_result.json
+bl_mcp_info.json
+.serena/
