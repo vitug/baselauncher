@@ -143,5 +143,52 @@ class TestUnwrap(unittest.TestCase):
         self.assertTrue(err)
 
 
+class TestRunBatchRetries(unittest.TestCase):
+    """Тикет #26: --retries N, по умолчанию 0 — одна попытка, ошибка наверх."""
+
+    def test_retries_default_zero(self):
+        ns = parse(['run-batch', '--base', 'x', '--key', '/UpdateDBCfg'])
+        self.assertEqual(ns.retries, 0)
+
+    def test_retries_flag(self):
+        ns = parse(['run-batch', '--base', 'x', '--key', '/UpdateDBCfg', '--retries', '3'])
+        self.assertEqual(ns.retries, 3)
+
+    def test_retries_not_passed_to_tool(self):
+        name, args = cli.tool_name_and_args(
+            parse(['run-batch', '--base', 'x', '--key', '/UpdateDBCfg', '--retries', '2']))
+        self.assertEqual(name, 'run_batch')
+        self.assertNotIn('retries', args)         # флаг чисто клиентский
+
+    def test_retries_loop_breaks_on_success(self):
+        """Успех с --retries>0 — повторов нет (один вызов _run_wait_live)."""
+        import unittest.mock as mock
+        ok = {'content': [{'type': 'text', 'text': '{"ok": true, "exit": 0}'}]}
+        with mock.patch.object(cli, '_run_wait_live', return_value=ok) as rw:
+            rc = cli.main(['run-batch', '--base', 'x', '--key', '/UpdateDBCfg',
+                           '--retries', '3'])
+        self.assertEqual(rc, 0)
+        self.assertEqual(rw.call_count, 1)
+
+    def test_retries_loop_repeats_on_error(self):
+        """Ошибка с --retries 2 — ровно 3 попытки, потом exit 1."""
+        import unittest.mock as mock
+        err = {'content': [{'type': 'text', 'text': '{"ok": false, "exit": 1}'}]}
+        with mock.patch.object(cli, '_run_wait_live', return_value=err) as rw:
+            rc = cli.main(['run-batch', '--base', 'x', '--key', '/UpdateDBCfg',
+                           '--retries', '2'])
+        self.assertEqual(rc, 1)
+        self.assertEqual(rw.call_count, 3)
+
+    def test_no_retry_by_default(self):
+        """Без флага ошибка — ровно 1 попытка (нет молчаливого retry-цикла #26)."""
+        import unittest.mock as mock
+        err = {'content': [{'type': 'text', 'text': '{"ok": false, "exit": 1}'}]}
+        with mock.patch.object(cli, '_run_wait_live', return_value=err) as rw:
+            rc = cli.main(['run-batch', '--base', 'x', '--key', '/UpdateDBCfg'])
+        self.assertEqual(rc, 1)
+        self.assertEqual(rw.call_count, 1)
+
+
 if __name__ == '__main__':
     unittest.main()

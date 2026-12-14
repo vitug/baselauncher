@@ -101,6 +101,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument('--root', help='каталог XML-исходников (files/dump-changes)')
     s.add_argument('--out', help='путь для /Out')
     s.add_argument('--timeout', type=float, help='секунды, по умолчанию 1800')
+    s.add_argument('--retries', type=int, default=0,
+                   help='доп. попыток при неудаче (тикет #26): по умолчанию 0 — '
+                        'одна попытка и ошибка наверх; >0 — только явным флагом')
     s.add_argument('--allow-running', action='store_true')
     s.add_argument('--allow-extra-files', action='store_true')
     s.add_argument('--skip-checkers', action='store_true')
@@ -172,7 +175,7 @@ def tool_name_and_args(ns) -> tuple:
     name = (ns.cmd or '').replace('-', '_')     # launcher-status → launcher_status и т.п.
     args = {}
     for k, v in vars(ns).items():
-        if k in ('cmd', 'json', 'verbose', 'async_') or v is None:
+        if k in ('cmd', 'json', 'verbose', 'async_', 'retries') or v is None:
             continue
         if k == 'job_id':                       # позиционный job-status/job-list
             if name == 'job_status':
@@ -530,6 +533,18 @@ def main(argv=None) -> int:
 
     if name == 'run_batch':                       # --wait по умолчанию: live-вывод
         res = _run_wait_live(name, args, verbose)
+        # тикет #26: ретраи ТОЛЬКО явным --retries N (default 0 — одна попытка
+        # и ошибка наверх; никакой молчаливой пересборки цепочки заливки)
+        retries = max(0, getattr(ns, 'retries', 0) or 0)
+        for attempt in range(retries):
+            obj, is_err = _unwrap(res)
+            if not is_err and not (isinstance(obj, dict) and obj.get('ok') is False):
+                break
+            print('[bl] попытка %d/%d (ошибка: %s)' % (
+                attempt + 2, retries + 1,
+                (obj.get('error') or obj.get('exit') or '?') if isinstance(obj, dict) else obj),
+                  file=sys.stderr, flush=True)
+            res = _run_wait_live(name, args, verbose)
     else:
         res = mcp.call_tool(name, args)
 
