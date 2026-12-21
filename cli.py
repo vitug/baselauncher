@@ -105,6 +105,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help='доп. попыток при неудаче (тикет #26): по умолчанию 0 — '
                         'одна попытка и ошибка наверх; >0 — только явным флагом')
     s.add_argument('--allow-running', action='store_true')
+    # 19.12.2026: /DisableStartupDialogs + /N на 8.3.27.2342 убивает Конфигуратор
+    # за 5 с с «Неправильный путь к файлу '1Cv8.cdn'. Схема не зарегистрирована».
+    s.add_argument('--keep-dialogs', dest='disable_dialogs', action='store_false',
+                   help='НЕ добавлять /DisableStartupDialogs (обход 1Cv8.cdn-краша)')
     s.add_argument('--allow-extra-files', action='store_true')
     s.add_argument('--skip-checkers', action='store_true')
     s.add_argument('--no-backup', dest='backup', action='store_false',
@@ -154,6 +158,117 @@ def build_parser() -> argparse.ArgumentParser:
     s = sp('delete-base', 'удалить базу/папку из ibases.v8i')
     s.add_argument('--base', required=True)
 
+    # ---- полный Coverage MCP→CLI (20.12: все фичи поддержаны агентами)
+    s = sp('dryrun', 'показать команду запуска, ничего не запуская')
+    s.add_argument('--base', required=True)
+    s.add_argument('--mode', choices=['enterprise', 'designer'])
+    s.add_argument('--platform')
+    s.add_argument('--key', action='append', dest='extra_keys')
+    s = sp('create-base', 'создать пустую файловую базу (ibcmd infobase create)')
+    s.add_argument('--path', required=True)
+    s.add_argument('--platform')
+    s.add_argument('--locale')
+    s = sp('move-base', 'переместить базу в другую папку дерева ibases.v8i')
+    s.add_argument('--base', required=True)
+    s.add_argument('--folder', required=True)
+    s = sp('set-credentials', 'сохранить пароли ИБ базы (Предприятие/Конфигуратор)')
+    s.add_argument('--base', required=True)
+    s.add_argument('--user')
+    s.add_argument('--user-cfg')
+    s.add_argument('--pwd')
+    s.add_argument('--pwd-cfg')
+    s = sp('set-platform', 'назначить базе платформу')
+    s.add_argument('--base', required=True)
+    s.add_argument('--platform')
+    s.add_argument('--auto', action='store_true')
+    s.add_argument('--mode', choices=['enterprise', 'designer'])
+    s = sp('set-storage', 'прописать базе хранилище конфигурации')
+    s.add_argument('--base', required=True)
+    s.add_argument('--dir')
+    s.add_argument('--user')
+    s.add_argument('--pwd')
+    s.add_argument('--clear', action='store_true')
+    s = sp('repository-connect', 'привязать базу к хранилищу (/ConfigurationRepositoryBindCfg)')
+    s.add_argument('--base', required=True)
+    s.add_argument('--no-force-replace-cfg', dest='force_replace_cfg', action='store_false')
+    s.add_argument('--no-force-bind', dest='force_bind_already_binded_user', action='store_false')
+    s.add_argument('--user')
+    s.add_argument('--pwd')
+    s = sp('base-users', 'список пользователей ИБ через COM')
+    s.add_argument('--base', required=True)
+    s.add_argument('--user')
+    s.add_argument('--pwd')
+    s.add_argument('--timeout', type=float)
+    s = sp('base-cominfo', 'COM-инфо базы (версия, режим, блокировки)')
+    s.add_argument('--base', required=True)
+    s.add_argument('--user')
+    s.add_argument('--pwd')
+    s.add_argument('--save', action='store_true')
+    s.add_argument('--timeout', type=float)
+    s = sp('com-credentials', 'какие COM-полномочия сохранены у базы')
+    s.add_argument('--base', required=True)
+    s = sp('base-maintenance', 'блокировка регламентных заданий/обслуживание базы')
+    s.add_argument('--base', required=True)
+    s.add_argument('--minutes', type=float)
+    s.add_argument('--note')
+    s.add_argument('--kick-sessions', action='store_true')
+    s.add_argument('--off', action='store_true')
+    s = sp('journal-reg-dump', 'выгрузка журнала регистрации')
+    s.add_argument('--base', required=True)
+    s.add_argument('--date-from')
+    s.add_argument('--date-to')
+    s.add_argument('--limit', type=int)
+    s.add_argument('--tip', type=int)
+    s.add_argument('--user')
+    s.add_argument('--pwd')
+    s.add_argument('--timeout', type=float)
+    s = sp('list-subsystems', 'подсистемы конфигурации из XML-выгрузки')
+    s.add_argument('--base', required=True)
+    s.add_argument('--subsystem')
+    s.add_argument('--dump-dir')
+    s.add_argument('--no-include-subsystems', dest='include_subsystems', action='store_false')
+    s = sp('upload-files-pipeline', 'пайплайн заливки правок в базу под хранилищем одним вызовом')
+    s.add_argument('--base', required=True)
+    s.add_argument('--merge-root')
+    s.add_argument('--passes', help='JSON: [{"name":..., "files":[...]}]')
+    s.add_argument('--object', action='append', dest='lock_objects',
+                   help='полное имя объекта хранилища, повторяемый')
+    s.add_argument('--uuid-map', help='JSON: {"rel": "uuid"}')
+    s.add_argument('--commit', action='store_true')
+    s.add_argument('--no-verify', dest='verify', action='store_false')
+    s.add_argument('--skip-checkers', action='store_true')
+    s.add_argument('--no-backup', dest='backup', action='store_false')
+    s.add_argument('--user')
+    s.add_argument('--pwd')
+
+    # ---- ibcmd без Конфигуратора (тикеты #29/#30/#31)
+    s = sp('ibcmd-ext', 'расширения через ibcmd: список/свойства/снятие безопасного режима')
+    s.add_argument('--base', required=True)
+    s.add_argument('--op', choices=['list', 'info', 'set'], default='list')
+    s.add_argument('--name', help='имя расширения (info/set)')
+    s.add_argument('--safe-mode', choices=['yes', 'no'], help='безопасный режим расширения')
+    s.add_argument('--active', choices=['yes', 'no'], help='активность расширения')
+    s.add_argument('--route', choices=['direct', 'agent'], default='direct',
+                   help='agent: поднять ibsrv и работать через --pid')
+    s.add_argument('--user')
+    s.add_argument('--pwd')
+    s.add_argument('--timeout', type=float)
+    s = sp('apply-db-cfg', 'применить конфигурацию к БД без Конфигуратора (ibcmd config apply)')
+    s.add_argument('--base', required=True)
+    s.add_argument('--dynamic', choices=['disable', 'enable'])
+    s.add_argument('--session-terminate', choices=['force', 'continue'])
+    s.add_argument('--route', choices=['direct', 'agent'], default='direct')
+    s.add_argument('--no-backup', dest='backup', action='store_false',
+                   help='без авто-бэкапа 1Cv8.1CD')
+    s.add_argument('--user')
+    s.add_argument('--pwd')
+    s.add_argument('--timeout', type=float)
+    s = sp('ibcmd-rs', 'ibcmd-rs: версия / экспорт CF/1CD→XML / проверка обновления на GitHub')
+    s.add_argument('--op', choices=['version', 'export', 'check-update'], default='version')
+    s.add_argument('--source', help='.cf или 1Cv8.1CD (export)')
+    s.add_argument('--target-dir', help='куда выгружать XML (export)')
+    s.add_argument('--timeout', type=float)
+
     # ---- фоновые задачи
     s = sp('job-status', 'статус фоновой задачи (run-batch --async и серверной)')
     s.add_argument('job_id')
@@ -167,7 +282,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 _BOOL_TOOL_ARGS = ('force', 'restart', 'empty_password', 'allow_running', 'allow_extra_files',
-                   'skip_checkers', 'dynamic', 'running_only')
+                   'skip_checkers', 'dynamic', 'running_only', 'save', 'auto', 'kick_sessions',
+                   'off', 'clear', 'commit', 'include_subsystems', 'force_replace_cfg',
+                   'force_bind_already_binded_user')
 
 
 def tool_name_and_args(ns) -> tuple:
@@ -190,6 +307,9 @@ def tool_name_and_args(ns) -> tuple:
         if k == 'backup':
             args['backup'] = v                # важно передавать и False (--no-backup)
             continue
+        if k == 'disable_dialogs':
+            args['disable_dialogs'] = v       # и False (--keep-dialogs)
+            continue
         if k == 'check':
             args['check'] = v
             continue
@@ -204,6 +324,18 @@ def tool_name_and_args(ns) -> tuple:
             continue
         if k in ('limit', 'timeout'):
             args[k] = v
+            continue
+        if k == 'op' and v == 'check-update':     # cli → MCP-имя операции ibcmd_rs
+            args['op'] = 'check_update'
+            continue
+        if k == 'verify':                       # важно передавать и False (--no-verify)
+            args['verify'] = v
+            continue
+        if k in ('passes', 'uuid_map') and isinstance(v, str):
+            try:                                # JSON-флаги пайплайна (upload-files-pipeline)
+                args[k] = json.loads(v)
+            except ValueError:
+                args['bad_json_' + k] = v       # наверх уйдёт ошибка инструмента
             continue
         args[k] = v
     return name, args

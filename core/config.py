@@ -138,6 +138,8 @@ def load() -> dict:
     cfg.setdefault('checkers', [])
     cfg.setdefault('integrations', [])
     cfg.setdefault('toolkit', {})
+    cfg.setdefault('ibcmd_rs', '')      # путь к ibcmd-rs.exe (опционально, тикет #29)
+    cfg.setdefault('net_proxy', '')     # HTTP-прокси для проверки обновлений (curl)
     # первичное наполнение — наши сервисы и чекеры (только если пусто; юзер правит в настройках)
     if not cfg['checkers']:
         cfg['checkers'] = _default_checkers()

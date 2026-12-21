@@ -22,6 +22,7 @@ import time
 from pathlib import Path
 
 from core import config, importer, launcher, loadxml, procs, v8i_writer
+from core import ibcmdagent as ibagent
 
 SERVER_NAME = 'baselauncher'
 SERVER_VERSION = '1.0.0'
@@ -2261,6 +2262,85 @@ def t_support_config(a: dict) -> dict:
                   'load': load_res})
 
 
+# ── ibcmd без Конфигуратора: расширения, apply, ibcmd-rs (тикетs #29/#30/#31) ──
+
+def _ibcmd_ctx(a: dict) -> dict:
+    """База+маршрут для ibcmd-операций; error → уже готовый ответ."""
+    st = _state()
+    try:
+        b = _resolve(st, str(a.get('base') or ''))
+    except Exception as e:                                   # noqa: BLE001
+        return {'error': 'база не найдена: %s' % e}
+    # креды: аргумент → сохранённые у базы (конвенция base_users/COM)
+    user = str(a.get('user') or '').strip() or str(b.get('user') or b.get('user_cfg') or '').strip()
+    pwd = a.get('pwd')
+    if pwd is None:
+        pwd = str(b.get('pwd') or '') if b.get('pwd_set') else ''
+    r = ibagent._route_ctx(b, str(a.get('route') or 'direct'), user, str(pwd))
+    return r
+
+
+def t_ibcmd_ext(a: dict) -> dict:
+    """Расширения через ibcmd: list / info / set (safe_mode, active) — тикет #31."""
+    r = _ibcmd_ctx(a)
+    if not r.get('ok'):
+        return _err(r.get('error') or 'база/маршрут не подошли')
+    op = str(a.get('op') or 'list')
+    tmo = float(a.get('timeout') or 0)
+    if op == 'list':
+        res = ibagent.ext_list(r, tmo)
+    elif op == 'info':
+        res = ibagent.ext_info(r, str(a.get('name') or ''), tmo)
+    else:
+        res = ibagent.ext_set(r, str(a.get('name') or ''),
+                              str(a.get('safe_mode') or ''), str(a.get('active') or ''), tmo)
+    return _text(res)
+
+
+def t_apply_db_cfg(a: dict) -> dict:
+    """ibcmd config apply --force: применить конфигурацию к БД без Designer (#30)."""
+    r = _ibcmd_ctx(a)
+    if not r.get('ok'):
+        return _err(r.get('error') or 'база/маршрут не подошли')
+    bkp = {}
+    if a.get('backup', True):
+        try:
+            bkp = ibagent.backup_cd(r.get('cd') or '')
+        except OSError as e:
+            return _err('бэкап не удался (база открыта?): %s' % e)
+    res = ibagent.apply_config(r, str(a.get('dynamic') or ''),
+                               str(a.get('session_terminate') or ''),
+                               float(a.get('timeout') or 0))
+    if bkp.get('backup'):
+        res['backup'] = bkp['backup']
+    return _text(res)
+
+
+def t_ibcmd_rs(a: dict) -> dict:
+    """ibcmd-rs: version / export / check_update (телеметрия запрещена)."""
+    cfg = config.load()
+    op = str(a.get('op') or 'version')
+    if op == 'version':
+        v = ibagent.rs_version(cfg)
+        return _text({'ok': bool(v), 'version': v,
+                      'path': ibagent.rs_path(cfg) or 'не настроен (config.json: ibcmd_rs)'})
+    if op == 'check_update':
+        res = ibagent.rs_latest(cfg)
+        if res.get('ok'):
+            res['local'] = ibagent.rs_version(cfg)
+            res['hint'] = ('обновление качаем вручную моими методами: curl -skL -x '
+                           '<MITM-прокси> <url> — утилита ничего не качает/не шлёт сама')
+        return _text(res)
+    if op == 'export':
+        src = str(a.get('source') or '')
+        dst = str(a.get('target_dir') or '')
+        if not src or not dst:
+            return _err('нужны source (.cf/1Cv8.1CD) и target_dir')
+        return _text(ibagent.rs_run(cfg, ['--source', src, 'export', '--target-dir', dst],
+                                    float(a.get('timeout') or 0)))
+    return _err("op: 'version' | 'export' | 'check_update'")
+
+
 # ── Фоновые задачи (async: true у любого инструмента) ──────────────────
 _JOBS: dict = {}
 _JOB_SEQ = 0
@@ -2700,6 +2780,42 @@ TOOLS = [
      {'job_id': {'type': 'string'}}, t_job_status),
     ('job_list', 'Список фоновых задач: id, инструмент, база, состояние, длительность.',
      {}, t_job_list),
+    # ── ibcmd без Конфигуратора + агентский режим + ibcmd-rs (тикетs #29/#30/#31) ──
+    ('ibcmd_ext', 'Управление расширениями конфигурации через ibcmd (без Конфигуратора, '
+     'тикет #31): op=list — список расширений; op=info — свойства по имени (включая '
+     'безопасный режим); op=set — изменить: safe_mode/active = "yes"/"no" (снятие '
+     'безопасного режима расширения = safe_mode:"no" — обработки расширения заработают). '
+     'route=direct (по умолчанию, файловая база через --db-path) или agent — поднимает '
+     'ibsrv.exe (автономный сервер, direct-gate) и работает через --pid; база должна быть '
+     'закрыта. user/pwd — пользователь ИБ (ibcmd без --user может ждать ввода). '
+     'Телеметрия/репорты утилит запрещены и блокируются.',
+     {'base': {'type': 'string'}, 'op': {'type': 'string', 'enum': ['list', 'info', 'set']},
+      'name': {'type': 'string'},
+      'safe_mode': {'type': 'string', 'enum': ['yes', 'no']},
+      'active': {'type': 'string', 'enum': ['yes', 'no']},
+      'route': {'type': 'string', 'enum': ['direct', 'agent']},
+      'user': {'type': 'string'}, 'pwd': {'type': 'string'},
+      'timeout': {'type': 'number'}}, t_ibcmd_ext),
+    ('apply_db_cfg', 'Применить конфигурацию к базе без Конфигуратора (тикет #30): '
+     'ibcmd infobase config apply --force. Перед применением — авто-бэкап 1Cv8.1CD '
+     '(backup=false отключает; база должна быть закрыта). dynamic="disable"|"enable"; '
+     'session_terminate="force"|"continue". route=direct|agent — как в ibcmd_ext.',
+     {'base': {'type': 'string'},
+      'dynamic': {'type': 'string', 'enum': ['disable', 'enable']},
+      'session_terminate': {'type': 'string', 'enum': ['force', 'continue']},
+      'route': {'type': 'string', 'enum': ['direct', 'agent']},
+      'backup': {'type': 'boolean', 'description': 'авто-бэкап 1Cv8.1CD, по умолчанию true'},
+      'user': {'type': 'string'}, 'pwd': {'type': 'string'},
+      'timeout': {'type': 'number'}}, t_apply_db_cfg),
+    ('ibcmd_rs', 'ibcmd-rs (Rust-реализация, опционально; путь в config.json: ibcmd_rs): '
+     'op=version — локальная версия; op=export — быстрый экспорт CF/1CD→XML '
+     '(source — .cf или 1Cv8.1CD, target_dir — куда; в разы быстрее платформенного '
+     'ibcmd на >=8.3.27); op=check_update — последний релиз на GitHub (тег/URL; качаем '
+     'вручную, утилита сама ничего не отправляет). Только читающие операции; запись — '
+     'нативным ibcmd. Телеметрия/репорты запрещены и блокируются.',
+     {'op': {'type': 'string', 'enum': ['version', 'export', 'check_update']},
+      'source': {'type': 'string'}, 'target_dir': {'type': 'string'},
+      'timeout': {'type': 'number'}}, t_ibcmd_rs),
 ]
 
 TOOL_MAP = {name: (desc, schema, fn) for name, desc, schema, fn in TOOLS}
@@ -2736,6 +2852,7 @@ REQUIRED = {
     'add_base': ['name'], 'add_folder': ['name'], 'move_base': ['base', 'folder'],
     'lock_library': ['base', 'library'], 'support_config': ['base'],
     'launch_params': ['base'],
+    'ibcmd_ext': ['base'], 'apply_db_cfg': ['base'],
 }
 
 

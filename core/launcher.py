@@ -79,8 +79,11 @@ def build_cmd(exe: str, mode: str, connect: str,
     # ключами клиент сам спрашивает сервер и перезапускает нужную установленную платформу
     # (так же делает 1С: /AppAutoCheckMode /AppAutoCheckVersion). Если нужной версии
     # в системе нет — 1С покажет своё сообщение, его поймает сторож.
+    # 19.12.2026: для ФАЙЛОВЫХ баз не добавляем — на хосте с MITM-прокси WinINET
+    # автопроверка версии уводила пакетный Конфигуратор в сетевой вис без /Out-сообщений.
     joined = ' '.join(parts).lower()
-    if '/appautocheckversion' not in joined:
+    file_base = 'file=' in (conn or '').lower()
+    if '/appautocheckversion' not in joined and not file_base:
         parts += ['/AppAutoCheckMode', '/AppAutoCheckVersion']
     return ' '.join(parts)
 
