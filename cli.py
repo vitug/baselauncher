@@ -25,7 +25,20 @@ import sys
 import time
 from pathlib import Path
 
+# консоль Windows по умолчанию cp1251 — форсируем UTF-8 вывод (→, ← и т.п.)
+for _s in (sys.stdout, sys.stderr):
+    _rc = getattr(_s, 'reconfigure', None)
+    if _rc:
+        try:
+            _rc(encoding='utf-8', errors='replace')
+        except Exception:
+            pass
+
 REPO = Path(__file__).resolve().parent
+if getattr(sys, 'frozen', False):
+    # exe-сборка (PyInstaller): пути данных/логов — как у серверной поставки
+    from core.paths import REPO as _ROOT
+    REPO = Path(_ROOT)
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
@@ -575,8 +588,10 @@ def _spawn_async(name: str, args: dict):
          'args': {k: v for k, v in args.items() if k != 'db_password'}}
     mcp._job_file(jid).write_text(json.dumps(j, ensure_ascii=False, default=str),
                                    encoding='utf-8')
+    cmd = ([sys.executable, '_job-exec', jid] if getattr(sys, 'frozen', False)
+           else [sys.executable, str(REPO / 'cli.py'), '_job-exec', jid])
     subprocess.Popen(
-        [sys.executable, str(REPO / 'cli.py'), '_job-exec', jid],
+        cmd,
         cwd=str(REPO), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0)
