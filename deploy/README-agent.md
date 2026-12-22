@@ -54,9 +54,6 @@ CLI питоном venv поставки с вычищенным окружен�
   без Конфигуратора; снятие безопасного режима: `--op set --name Расш --safe-mode no`
 - `apply-db-cfg --base <...> [--dynamic disable|enable] [--session-terminate force|continue]`
   ` [--route direct|agent] [--no-backup]` — применить конфигурацию к БД
-- `rs-экспорт: bl ibcmd-rs [--op version|export|check-update]`
-  ` [--source .cf|1Cv8.1CD --target-dir D:/xml]` — быстрый экспорт XML и проверка
-  обновлений; телеметрия/репорты утилит запрещены и блокируются
 
 Глобально: `--json` (машинный вывод для агента), `--verbose`.
 
