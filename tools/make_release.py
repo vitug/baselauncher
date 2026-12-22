@@ -27,12 +27,15 @@ DEPLOY = ROOT / 'deploy'
 
 # что кладём в поставку
 DIRS = ['app', 'core', 'assets', 'docs']
-FILES = ['boot.py', 'run_server.py', 'mcp_server.py', 'dev.py', 'README.md', 'requirements.txt']
+FILES = ['boot.py', 'run_server.py', 'mcp_server.py', 'dev.py', 'cli.py',
+         'README.md', 'requirements.txt']
 # файлы поставки: (источник в deploy/, имя в пакете)
 DEPLOY_FILES = [('INSTALL.md', 'INSTALL.md'),
                 ('BaseLauncher.cmd', 'BaseLauncher.cmd'),
                 ('install.cmd', 'install.cmd'),
-                ('install-autostart.cmd', 'install-autostart.cmd')]
+                ('install-autostart.cmd', 'install-autostart.cmd'),
+                ('bl.py', 'bl.py'),
+                ('README-agent.md', 'README-agent.md')]
 
 # чего в поставке быть не должно ни при каких условиях
 FORBIDDEN_NAMES = ('config.json', 'launches.log', 'server.log', 'boot.log', 'focus.log',
